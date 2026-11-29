@@ -2,11 +2,14 @@
 
 from ninja import Router, Schema, Form, File
 from ninja.files import UploadedFile
-from decimal import Decimal
+from ninja.errors import HttpError
+from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional, Any
 from datetime import datetime
 from django.shortcuts import get_object_or_404
 from django.db import IntegrityError, transaction
+from django.core.files.storage import default_storage
 from django.utils import timezone
 
 from .models import (
@@ -308,40 +311,100 @@ def handle_create_purchase_invoice(payload: PurchaseInvoiceIn):
     return {"status": "success", "invoice_id": invoice.id, "total": total_invoice_sum}
 
 
-def handle_list_purchase_invoices():
-    invoices = PurchaseInvoice.objects.select_related('supplier').prefetch_related('items__ingredient').all().order_by('-id')
-    result = []
-    for inv in invoices:
-        items = []
-        for item in inv.items.all():
-            items.append({
-                "id": item.id,
-                "ingredient_id": item.ingredient_id,
-                "ingredient_name": item.ingredient.name,
-                "unit": item.ingredient.unit,
-                "unit_display": item.ingredient.get_unit_display() if hasattr(item.ingredient, 'get_unit_display') else item.ingredient.unit,
-                "quantity": float(item.quantity),
-                "unit_price": float(item.unit_price),
-                "total_price": float(item.total_price),
-            })
-        result.append({
-            "id": inv.id,
-            "invoice_number": inv.invoice_number,
-            "supplier_id": inv.supplier_id,
-            "supplier_name": inv.supplier.name,
-            "supplier_company": inv.supplier.company_name or "",
-            "supplier_phone": inv.supplier.phone,
-            "supplier_tax_number": inv.supplier.tax_number or "",
-            "total_amount": float(inv.total_amount),
-            "paid_amount": float(inv.paid_amount),
-            "remaining_amount": round(float(inv.total_amount) - float(inv.paid_amount), 2),
-            "status": inv.status,
-            "status_display": dict(PurchaseInvoice.STATUS_CHOICES).get(inv.status, inv.status),
-            "invoice_date": inv.invoice_date.strftime("%Y-%m-%d") if inv.invoice_date else "",
-            "created_at": inv.created_at.strftime("%Y-%m-%d %H:%M"),
-            "items_count": len(items),
-            "items": items,
+def _format_dt(value, fmt: str) -> str:
+    """تنسيق التاريخ بأمان دون جمل if/else"""
+    match value:
+        case None:
+            return ""
+        case _:
+            return value.strftime(fmt)
+
+
+def _resolve_status(status: str, total: float, paid: float, status_map: dict) -> tuple[str, float]:
+    """معالجة تعدد حالات الفاتورة وحساب المتبقي عبر Switch-Case"""
+    match status:
+        case "PAID":
+            return status_map.get(status, "مدفوعة بالكامل"), 0.0
+        case "PARTIAL":
+            return status_map.get(status, "مدفوعة جزئياً"), round(total - paid, 2)
+        case "PENDING" | "UNPAID":
+            return status_map.get(status, "غير مدفوعة"), round(total - paid, 2)
+        case "CANCELLED":
+            return status_map.get(status, "ملغاة"), 0.0
+        case _:
+            return status_map.get(status, status or ""), round(total - paid, 2)
+
+
+def handle_list_purchase_invoices(limit: int = 100, offset: int = 0):
+    status_map = dict(getattr(PurchaseInvoice, "STATUS_CHOICES", []))
+    unit_map = dict(getattr(Ingredient, "UNIT_CHOICES", []))
+
+    invoices_rows = list(
+        PurchaseInvoice.objects
+        .order_by("-id")
+        .values(
+            "id", "invoice_number", "supplier_id",
+            "supplier__name", "supplier__company_name", "supplier__phone", "supplier__tax_number",
+            "total_amount", "paid_amount", "status", "invoice_date", "created_at"
+        )[offset : offset + limit]
+    )
+
+    # الخروج المبكر في حال عدم وجود فواتير
+    match invoices_rows:
+        case []:
+            return []
+
+    invoice_ids = [row["id"] for row in invoices_rows]
+    items_by_invoice = defaultdict(list)
+
+    items_rows = PurchaseInvoiceItem.objects.filter(invoice_id__in=invoice_ids).values(
+        "id", "invoice_id", "ingredient_id",
+        "ingredient__name", "ingredient__unit",
+        "quantity", "unit_price", "total_price"
+    )
+
+    for item in items_rows:
+        unit_code = item["ingredient__unit"] or ""
+        items_by_invoice[item["invoice_id"]].append({
+            "id": item["id"],
+            "ingredient_id": item["ingredient_id"],
+            "ingredient_name": item["ingredient__name"] or "مادة محذوفة",
+            "unit": unit_code,
+            "unit_display": unit_map.get(unit_code, unit_code),
+            "quantity": float(item["quantity"] or 0),
+            "unit_price": float(item["unit_price"] or 0),
+            "total_price": float(item["total_price"] or 0),
         })
+
+    result = []
+    for inv in invoices_rows:
+        inv_id = inv["id"]
+        inv_items = items_by_invoice[inv_id]
+        total_amount = float(inv["total_amount"] or 0)
+        paid_amount = float(inv["paid_amount"] or 0)
+        status_display, remaining_amount = _resolve_status(
+            inv["status"], total_amount, paid_amount, status_map
+        )
+
+        result.append({
+            "id": inv_id,
+            "invoice_number": inv["invoice_number"] or "",
+            "supplier_id": inv["supplier_id"],
+            "supplier_name": inv["supplier__name"] or "مورد غير محدد",
+            "supplier_company": inv["supplier__company_name"] or "",
+            "supplier_phone": inv["supplier__phone"] or "",
+            "supplier_tax_number": inv["supplier__tax_number"] or "",
+            "total_amount": total_amount,
+            "paid_amount": paid_amount,
+            "remaining_amount": remaining_amount,
+            "status": inv["status"],
+            "status_display": status_display,
+            "invoice_date": _format_dt(inv["invoice_date"], "%Y-%m-%d"),
+            "created_at": _format_dt(inv["created_at"], "%Y-%m-%d %H:%M"),
+            "items_count": len(inv_items),
+            "items": inv_items,
+        })
+
     return result
 
 
@@ -576,102 +639,203 @@ class CreateStocktakeInput(Schema):
     auto_reconcile: bool = True  # تسوية رصيد المخزون فورياً مع الجرد الفعلي
 
 
-def handle_get_items_for_stocktaking(request=None):
-    ingredients = Ingredient.objects.all().order_by('name')
-    result = []
-    for ing in ingredients:
-        cost = float(ing.cost_per_unit)
-        stock = round(float(ing.current_stock), 3)
-        img_url = None
-        if ing.image:
+def _resolve_base_url(request) -> str:
+    """استخراج رابط الأساس مرة واحدة خارج الحلقة"""
+    match request:
+        case None:
+            return ""
+        case _:
+            return request.build_absolute_uri("/").rstrip("/")
+
+
+def _resolve_image_url(image_path: str | None, base_url: str) -> str | None:
+    """بناء رابط الصورة عبر Switch-Case دون شروط متداخلة"""
+    match image_path:
+        case None | "":
+            return None
+        case url if url.startswith(("http://", "https://")):
+            return url
+        case path:
             try:
-                img_url = ing.image.url
-                if request and not img_url.startswith(('http://', 'https://')):
-                    img_url = request.build_absolute_uri(img_url)
-            except Exception:
-                img_url = None
+                storage_url = default_storage.url(path)
+            except ValueError:
+                return None
+
+            match storage_url.startswith(("http://", "https://")):
+                case True:
+                    return storage_url
+                case False:
+                    return f"{base_url}/{storage_url.lstrip('/')}"
+
+
+def handle_get_items_for_stocktaking(request=None):
+    # 1. تحضير الثوابت خارج الحلقة لتنفيذها مرة واحدة فقط
+    unit_map = dict(getattr(Ingredient, "UNIT_CHOICES", []))
+    base_url = _resolve_base_url(request)
+
+    # 2. جلب الحقول المطلوبة فقط كقواميس خفيفة (بدون بناء كائنات ORM)
+    ingredients_rows = (
+        Ingredient.objects
+        .order_by("name")
+        .values(
+            "id", "name", "current_stock", "unit",
+            "cost_per_unit", "reorder_level", "image", "last_updated"
+        )
+    )
+
+    result = []
+    for ing in ingredients_rows:
+        raw_cost = float(ing["cost_per_unit"] or 0)
+        raw_stock = float(ing["current_stock"] or 0)
+        unit_code = ing["unit"] or ""
 
         result.append({
-            "id": ing.id,
-            "name": ing.name,
-            "current_stock": stock,
-            "unit": ing.unit,
-            "unit_display": ing.get_unit_display() if hasattr(ing, 'get_unit_display') else ing.unit,
-            "cost_per_unit": cost,
-            "total_value": round(stock * cost, 2),
-            "reorder_level": float(ing.reorder_level),
-            "image": img_url,
-            "last_updated": ing.last_updated.strftime("%Y-%m-%d %H:%M") if ing.last_updated else "",
+            "id": ing["id"],
+            "name": ing["name"] or "",
+            "current_stock": round(raw_stock, 3),
+            "unit": unit_code,
+            "unit_display": unit_map.get(unit_code, unit_code),
+            "cost_per_unit": raw_cost,
+            "total_value": round(raw_stock * raw_cost, 2),
+            "reorder_level": float(ing["reorder_level"] or 0),
+            "image": _resolve_image_url(ing["image"], base_url),
+            "last_updated": _format_dt(ing["last_updated"], "%Y-%m-%d %H:%M"),
         })
+
     return result
 
 
+QTY_PREC = Decimal("0.001")
+MONEY_PREC = Decimal("0.01")
+
+
+def _quantize_qty(val) -> Decimal:
+    return Decimal(str(val or 0)).quantize(QTY_PREC, rounding=ROUND_HALF_UP)
+
+
+def _quantize_money(val: Decimal) -> Decimal:
+    return val.quantize(MONEY_PREC, rounding=ROUND_HALF_UP)
+
+
+def _classify_variance(diff: Decimal) -> tuple[str, int, int, int]:
+    """تصنيف حالة الجرد عبر Switch-Case وإرجاع عدادات المطابقة/العجز/الزيادة"""
+    match diff:
+        case d if abs(d) < Decimal("0.0001"):
+            return "MATCHED", 1, 0, 0
+        case d if d < 0:
+            return "SHORTAGE", 0, 1, 0
+        case _:
+            return "SURPLUS", 0, 0, 1
+
+
+def _resolve_stocktake_meta(auto_reconcile: bool, now) -> tuple[str, object, str]:
+    """تحديد حالة الجرد ووقت الاعتماد ورسالة الاستجابة"""
+    match auto_reconcile:
+        case True:
+            return "APPLIED", now, "تم اعتماد وتسوية الجرد وتحديث أرصدة المخزون بنجاح!"
+        case False:
+            return "DRAFT", None, "تم حفظ مسودة الجرد بنجاح!"
+
+
 def handle_create_stocktake(payload: CreateStocktakeInput):
+    # 1. التحقق المسبق من وجود أصناف وعدم تكرارها
+    match payload.items:
+        case []:
+            raise HttpError(400, "لا يمكن إنشاء جرد فارغ بدون أصناف.")
+
+    ingredient_ids = [item.ingredient_id for item in payload.items]
+    match len(ingredient_ids) == len(set(ingredient_ids)):
+        case False:
+            raise HttpError(400, "يوجد تكرار في أحد الأصناف داخل قائمة الجرد.")
+
     with transaction.atomic():
         now = timezone.now()
-        ref_num = payload.reference_number
-        if not ref_num or not ref_num.strip():
-            ref_num = f"STK-{now.strftime('%Y%m%d%H%M%S')}"
+        raw_ref = (payload.reference_number or "").strip()
+        ref_num = raw_ref or f"STK-{now.strftime('%Y%m%d%H%M%S')}"
+        status_val, applied_at_val, success_msg = _resolve_stocktake_meta(payload.auto_reconcile, now)
 
-        status_val = 'APPLIED' if payload.auto_reconcile else 'DRAFT'
-        applied_at_val = now if payload.auto_reconcile else None
+        # 2. جلب وقفل جميع المواد المطلوبة باستعلام واحد لمنع تضارب المبيعات الحية
+        ingredients_map = (
+            Ingredient.objects
+            .select_for_update()
+            .in_bulk(ingredient_ids)
+        )
+
+        missing_ids = set(ingredient_ids) - set(ingredients_map.keys())
+        match bool(missing_ids):
+            case True:
+                raise HttpError(404, f"الأصناف التالية غير موجودة في المخزن: {sorted(missing_ids)}")
 
         stocktake = Stocktake.objects.create(
-            reference_number=ref_num.strip(),
+            reference_number=ref_num,
             performed_by=payload.performed_by or "المدير",
             status=status_val,
             applied_at=applied_at_val,
             notes=payload.notes or "",
         )
 
-        total_sys_val = Decimal('0.00')
-        total_act_val = Decimal('0.00')
+        total_sys_val = Decimal("0.00")
+        total_act_val = Decimal("0.00")
+        total_var_val = Decimal("0.00")
         items_matched = 0
         items_shortage = 0
         items_surplus = 0
 
+        stocktake_items_to_create = []
+        ingredients_to_update = []
+
+        # 3. المعالجة الحسابية في الذاكرة بدون أي استعلام SQL داخل الحلقة
         for item_data in payload.items:
-            ingredient = get_object_or_404(Ingredient, id=item_data.ingredient_id)
-            sys_qty = float(ingredient.current_stock)
-            act_qty = float(item_data.actual_stock)
-            diff = round(act_qty - sys_qty, 3)
-            unit_cost = ingredient.cost_per_unit
-            var_val = Decimal(str(round(diff * float(unit_cost), 2)))
+            ingredient = ingredients_map[item_data.ingredient_id]
 
-            if abs(diff) < 0.0001:
-                item_status = 'MATCHED'
-                items_matched += 1
-            elif diff < 0:
-                item_status = 'SHORTAGE'
-                items_shortage += 1
-            else:
-                item_status = 'SURPLUS'
-                items_surplus += 1
+            sys_qty = _quantize_qty(ingredient.current_stock)
+            act_qty = _quantize_qty(item_data.actual_stock)
+            diff = _quantize_qty(act_qty - sys_qty)
+            unit_cost = Decimal(str(ingredient.cost_per_unit or 0))
 
-            total_sys_val += Decimal(str(round(sys_qty * float(unit_cost), 2)))
-            total_act_val += Decimal(str(round(act_qty * float(unit_cost), 2)))
+            sys_line_val = _quantize_money(sys_qty * unit_cost)
+            act_line_val = _quantize_money(act_qty * unit_cost)
+            var_val = _quantize_money(diff * unit_cost)
 
-            StocktakeItem.objects.create(
-                stocktake=stocktake,
-                ingredient=ingredient,
-                system_stock=sys_qty,
-                actual_stock=act_qty,
-                difference=diff,
-                unit_cost=unit_cost,
-                variance_value=var_val,
-                status=item_status,
-                notes=item_data.notes or "",
+            item_status, m_inc, sh_inc, su_inc = _classify_variance(diff)
+            items_matched += m_inc
+            items_shortage += sh_inc
+            items_surplus += su_inc
+
+            total_sys_val += sys_line_val
+            total_act_val += act_line_val
+            total_var_val += var_val
+
+            stocktake_items_to_create.append(
+                StocktakeItem(
+                    stocktake=stocktake,
+                    ingredient=ingredient,
+                    system_stock=sys_qty,
+                    actual_stock=act_qty,
+                    difference=diff,
+                    unit_cost=unit_cost,
+                    variance_value=var_val,
+                    status=item_status,
+                    notes=item_data.notes or "",
+                )
             )
 
-            # عند التسوية التلقائية: يتم تعديل رصيد المادة الفعلي في قاعدة البيانات
-            if payload.auto_reconcile:
-                ingredient.current_stock = act_qty
-                ingredient.save()
+            match payload.auto_reconcile:
+                case True:
+                    ingredient.current_stock = act_qty
+                    ingredients_to_update.append(ingredient)
+
+        # 4. الحفظ المجمّع (استعلام واحد للإدراج واستعلام واحد للتحديث)
+        StocktakeItem.objects.bulk_create(stocktake_items_to_create)
+
+        match bool(ingredients_to_update):
+            case True:
+                Ingredient.objects.bulk_update(ingredients_to_update, ["current_stock"])
 
         stocktake.total_system_value = total_sys_val
         stocktake.total_actual_value = total_act_val
-        stocktake.net_variance_value = total_act_val - total_sys_val
-        stocktake.total_items_counted = len(payload.items)
+        stocktake.net_variance_value = total_var_val
+        stocktake.total_items_counted = len(stocktake_items_to_create)
         stocktake.items_matched = items_matched
         stocktake.items_with_shortage = items_shortage
         stocktake.items_with_surplus = items_surplus
@@ -689,49 +853,117 @@ def handle_create_stocktake(payload: CreateStocktakeInput):
             "total_system_value": float(stocktake.total_system_value),
             "total_actual_value": float(stocktake.total_actual_value),
             "reconciled": payload.auto_reconcile,
-            "message": "تم اعتماد وتسوية الجرد وتحديث أرصدة المخزون بنجاح!" if payload.auto_reconcile else "تم حفظ مسودة الجرد بنجاح!"
+            "message": success_msg,
         }
 
 
-def handle_list_stocktakes():
-    stocktakes = Stocktake.objects.prefetch_related('items__ingredient').all().order_by('-id')
-    result = []
-    for st in stocktakes:
-        items = []
-        for it in st.items.all():
-            items.append({
-                "id": it.id,
-                "ingredient_id": it.ingredient_id,
-                "ingredient_name": it.ingredient.name,
-                "unit": it.ingredient.unit,
-                "unit_display": it.ingredient.get_unit_display() if hasattr(it.ingredient, 'get_unit_display') else it.ingredient.unit,
-                "system_stock": float(it.system_stock),
-                "actual_stock": float(it.actual_stock),
-                "difference": float(it.difference),
-                "unit_cost": float(it.unit_cost),
-                "variance_value": float(it.variance_value),
-                "status": it.status,
-                "status_display": dict(StocktakeItem.STATUS_CHOICES).get(it.status, it.status),
-                "notes": it.notes or "",
-            })
-        result.append({
-            "id": st.id,
-            "reference_number": st.reference_number,
-            "performed_by": st.performed_by,
-            "status": st.status,
-            "status_display": dict(Stocktake.STATUS_CHOICES).get(st.status, st.status),
-            "created_at": st.created_at.strftime("%Y-%m-%d %H:%M"),
-            "applied_at": st.applied_at.strftime("%Y-%m-%d %H:%M") if st.applied_at else "",
-            "notes": st.notes or "",
-            "total_system_value": float(st.total_system_value),
-            "total_actual_value": float(st.total_actual_value),
-            "net_variance_value": float(st.net_variance_value),
-            "total_items_counted": st.total_items_counted,
-            "items_with_shortage": st.items_with_shortage,
-            "items_with_surplus": st.items_with_surplus,
-            "items_matched": st.items_matched,
-            "items": items,
+def _resolve_item_status(status: str, status_map: dict) -> str:
+    """تحديد اسم حالة بند الجرد عبر Switch-Case"""
+    match status:
+        case "MATCHED":
+            return status_map.get(status, "مطابق")
+        case "SHORTAGE":
+            return status_map.get(status, "عجز")
+        case "SURPLUS":
+            return status_map.get(status, "زيادة")
+        case _:
+            return status_map.get(status, status or "")
+
+
+def _resolve_stocktake_status(status: str, status_map: dict) -> str:
+    """تحديد اسم حالة محضر الجرد عبر Switch-Case"""
+    match status:
+        case "APPLIED":
+            return status_map.get(status, "معتمد ومُسوّى")
+        case "DRAFT":
+            return status_map.get(status, "مسودة")
+        case "CANCELLED":
+            return status_map.get(status, "ملغى")
+        case _:
+            return status_map.get(status, status or "")
+
+
+def handle_list_stocktakes(limit: int = 50, offset: int = 0):
+    # 1. استخراج القواميس الثابتة مرة واحدة خارج الحلقات
+    stocktake_status_map = dict(getattr(Stocktake, "STATUS_CHOICES", []))
+    item_status_map = dict(getattr(StocktakeItem, "STATUS_CHOICES", []))
+    unit_map = dict(getattr(Ingredient, "UNIT_CHOICES", []))
+
+    # 2. جلب محاضر الجرد كقواميس خفيفة مع التصفح (Pagination)
+    stocktakes_rows = list(
+        Stocktake.objects
+        .order_by("-id")
+        .values(
+            "id", "reference_number", "performed_by", "status",
+            "created_at", "applied_at", "notes",
+            "total_system_value", "total_actual_value", "net_variance_value",
+            "total_items_counted", "items_with_shortage",
+            "items_with_surplus", "items_matched"
+        )[offset : offset + limit]
+    )
+
+    # خروج مبكر عبر Switch-Case في حال عدم وجود سجلات
+    match stocktakes_rows:
+        case []:
+            return []
+
+    stocktake_ids = [row["id"] for row in stocktakes_rows]
+    items_by_stocktake = defaultdict(list)
+
+    # 3. جلب جميع البنود باستعلام واحد مرتب دون بناء كائنات ORM
+    items_rows = (
+        StocktakeItem.objects
+        .filter(stocktake_id__in=stocktake_ids)
+        .order_by("id")
+        .values(
+            "id", "stocktake_id", "ingredient_id",
+            "ingredient__name", "ingredient__unit",
+            "system_stock", "actual_stock", "difference",
+            "unit_cost", "variance_value", "status", "notes"
+        )
+    )
+
+    for it in items_rows:
+        unit_code = it["ingredient__unit"] or ""
+        items_by_stocktake[it["stocktake_id"]].append({
+            "id": it["id"],
+            "ingredient_id": it["ingredient_id"],
+            "ingredient_name": it["ingredient__name"] or "مادة محذوفة",
+            "unit": unit_code,
+            "unit_display": unit_map.get(unit_code, unit_code),
+            "system_stock": round(float(it["system_stock"] or 0), 3),
+            "actual_stock": round(float(it["actual_stock"] or 0), 3),
+            "difference": round(float(it["difference"] or 0), 3),
+            "unit_cost": round(float(it["unit_cost"] or 0), 2),
+            "variance_value": round(float(it["variance_value"] or 0), 2),
+            "status": it["status"],
+            "status_display": _resolve_item_status(it["status"], item_status_map),
+            "notes": it["notes"] or "",
         })
+
+    # 4. تجميع النتيجة النهائية بحلقة واحدة
+    result = []
+    for st in stocktakes_rows:
+        st_items = items_by_stocktake[st["id"]]
+        result.append({
+            "id": st["id"],
+            "reference_number": st["reference_number"] or "",
+            "performed_by": st["performed_by"] or "",
+            "status": st["status"],
+            "status_display": _resolve_stocktake_status(st["status"], stocktake_status_map),
+            "created_at": _format_dt(st["created_at"], "%Y-%m-%d %H:%M"),
+            "applied_at": _format_dt(st["applied_at"], "%Y-%m-%d %H:%M"),
+            "notes": st["notes"] or "",
+            "total_system_value": round(float(st["total_system_value"] or 0), 2),
+            "total_actual_value": round(float(st["total_actual_value"] or 0), 2),
+            "net_variance_value": round(float(st["net_variance_value"] or 0), 2),
+            "total_items_counted": st["total_items_counted"] or len(st_items),
+            "items_with_shortage": st["items_with_shortage"] or 0,
+            "items_with_surplus": st["items_with_surplus"] or 0,
+            "items_matched": st["items_matched"] or 0,
+            "items": st_items,
+        })
+
     return result
 
 
