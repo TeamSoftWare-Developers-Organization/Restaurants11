@@ -239,23 +239,23 @@ export default function ExecutiveOperationsDigest() {
                 {/* 4. المبيعات والوفر المالي */}
                 <div
                     onClick={() => navigateTo('/pos')}
-                    className="group bg-gradient-to-br from-indigo-50/50 to-purple-50/50 dark:from-indigo-950/20 dark:to-purple-950/20 hover:from-indigo-50 hover:to-purple-50 p-3.5 rounded-2xl border border-indigo-200/50 dark:border-indigo-900/40 transition-all cursor-pointer shadow-2xs hover:shadow-sm"
+                    className="group bg-gradient-to-br from-indigo-50/90 to-purple-50/90 dark:from-indigo-950/35 dark:to-purple-950/35 hover:from-indigo-100 hover:to-purple-100 dark:hover:from-indigo-900/50 dark:hover:to-purple-900/50 p-3.5 rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 hover:border-indigo-300 dark:hover:border-indigo-400/50 transition-all cursor-pointer shadow-2xs hover:shadow-sm"
                 >
                     <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[11px] font-black text-indigo-700 dark:text-indigo-300">مبيعات اليوم والوفر</span>
-                        <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+                        <span className="text-[11px] font-black text-indigo-900 dark:text-indigo-200">مبيعات اليوم والوفر</span>
+                        <div className="w-6 h-6 rounded-lg bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center shadow-xs">
                             <Sparkles className="w-3.5 h-3.5" />
                         </div>
                     </div>
                     <div className="flex items-baseline gap-1">
-                        <span className="text-xl font-black text-indigo-600 dark:text-indigo-400 tabular-nums">
+                        <span className="text-xl font-black text-indigo-700 dark:text-indigo-300 tabular-nums">
                             {digest.sales_and_savings.today_revenue}
                         </span>
-                        <span className="text-[10px] font-bold text-gray-400">د.ل</span>
+                        <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-300/70">د.ل</span>
                     </div>
-                    <div className="text-[10px] font-black text-indigo-700 dark:text-indigo-300 mt-1 flex items-center justify-between">
+                    <div className="text-[10px] font-black text-indigo-800 dark:text-indigo-200 mt-1 flex items-center justify-between">
                         <span>وفر عمالة: ~{digest.sales_and_savings.daily_ai_savings} د.ل</span>
-                        <ChevronLeft className="w-3 h-3 group-hover:-translate-x-0.5 transition-transform" />
+                        <ChevronLeft className="w-3 h-3 text-indigo-600 dark:text-indigo-300 group-hover:-translate-x-0.5 transition-transform" />
                     </div>
                 </div>
             </div>

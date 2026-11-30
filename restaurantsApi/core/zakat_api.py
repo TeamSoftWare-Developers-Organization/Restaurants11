@@ -329,15 +329,8 @@ def record_zakat_disbursement(request, payload: ZakatDisbursementIn):
             notes=payload.notes or ""
         )
 
-        # تحديث المدفوع
-        new_paid = float(calc.zakat_paid) + float(payload.amount)
-        calc.zakat_paid = Decimal(str(round(new_paid, 2)))
-        
-        if new_paid >= float(calc.zakat_due):
-            calc.status = 'PAID'
-        elif new_paid > 0:
-            calc.status = 'PARTIALLY_PAID'
-        calc.save()
+        # يتم تحديث إجمالي المدفوع وحالة الحسبة تلقائياً عبر ZakatDisbursement.save()
+        calc.refresh_from_db()
 
         # قيد في الخزينة إذا طلب المستخدم
         if payload.record_in_treasury:

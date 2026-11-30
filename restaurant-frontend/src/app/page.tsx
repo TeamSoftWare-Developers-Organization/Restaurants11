@@ -87,9 +87,6 @@ export default function Dashboard() {
                 <span className="text-xs font-black px-2.5 py-1 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/25 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 dark:border-indigo-500/35">
                   نظام رستو تك
                 </span>
-                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
-                  النسخة السحابية + سطح المكتب
-                </span>
               </div>
               <p className="text-xs sm:text-[13px] text-gray-600 dark:text-gray-300 font-medium mt-1">
                 نظام إدارة المطاعم والكافيهات الذكي ونقاط البيع السريعة
