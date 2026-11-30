@@ -202,8 +202,8 @@ class LicenseService:
                     return SystemLicense.objects.create(
                         machine_id=current_m_id,
                         installed_at=timezone.now(),
-                        trial_days=1,
-                        trial_hours=1.0,
+                        trial_days=15,
+                        trial_hours=360.0,
                         is_activated=False,
                         license_type="TRIAL",
                     )
@@ -246,7 +246,7 @@ class LicenseService:
         lic = cls.get_or_initialize_license()
         is_cloud = is_cloud_environment() or lic.license_type == "CLOUD"
         raw_trial_hours = getattr(lic, "trial_hours", None)
-        trial_hours_val = 1.0 if raw_trial_hours is None else float(raw_trial_hours)
+        trial_hours_val = 360.0 if raw_trial_hours is None else float(raw_trial_hours)
 
         match (is_cloud, bool(lic.is_valid), trial_hours_val == 0.0):
             case (True, _, _) | (_, True, _):

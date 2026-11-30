@@ -59,7 +59,7 @@ export function useLicenseGuard() {
   const expirationTimestamp = useMemo(() => {
     if (!license?.installed_at || license.license_type === 'CLOUD' || (license as any)?.is_cloud) return null;
     const installedMs = new Date(license.installed_at).getTime();
-    const durationMs = (license.trial_duration_seconds || 3600) * 1000;
+    const durationMs = (license.trial_duration_seconds || 1296000) * 1000;
     return installedMs + durationMs;
   }, [license?.installed_at, license?.trial_duration_seconds, license?.license_type]);
 
@@ -105,9 +105,15 @@ export function useLicenseGuard() {
 
   const formatCountdown = useCallback((secs: number) => {
     if (secs <= 0) return 'انتهت مدة التجربة';
-    const hours = Math.floor(secs / 3600);
-    const mins = Math.floor((secs % 3600) / 60);
-    const s = secs % 60;
+    const days = Math.floor(secs / 86400);
+    const remDaySecs = secs % 86400;
+    const hours = Math.floor(remDaySecs / 3600);
+    const mins = Math.floor((remDaySecs % 3600) / 60);
+    const s = remDaySecs % 60;
+
+    if (days > 0) {
+      return `${days} يوم و ${hours} ساعة و ${mins} دقيقة`;
+    }
     if (hours > 0) {
       return `${hours} ساعة و ${mins} دقيقة و ${s} ثانية`;
     }

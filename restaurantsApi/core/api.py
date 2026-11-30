@@ -348,8 +348,8 @@ class LicenseStatusOut(Schema):
     machine_id: str
     installed_at: str
     trial_days: int
-    trial_hours: float = 1.0
-    trial_duration_seconds: int = 3600
+    trial_hours: float = 360.0
+    trial_duration_seconds: int = 1296000
     is_activated: bool
     license_type: str
     product_key: Optional[str] = None
@@ -396,21 +396,27 @@ def activate_product_key(request, data: LicenseActivateIn):
     }
 
 
-@license_router.post("/trial/start-1hour/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
-def start_one_hour_trial(request):
+@license_router.post("/trial/start-15days/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
+def start_fifteen_days_trial(request):
     _require_superdev_device(request)
     from core.license_service import LicenseService
 
     lic = LicenseService.get_or_initialize_license()
     lic.is_activated = False
     lic.license_type = "TRIAL"
-    lic.trial_hours = 1.0
-    lic.trial_days = 1
+    lic.trial_hours = 360.0
+    lic.trial_days = 15
     lic.installed_at = timezone.now()
     lic.product_key = None
     lic.activated_at = None
     lic.save()
     return LicenseService.get_license_status()
+
+
+# توافقية مع المسار القديم
+@license_router.post("/trial/start-1hour/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
+def start_one_hour_trial(request):
+    return start_fifteen_days_trial(request)
 
 
 @license_router.post("/trial/expire-now/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
@@ -421,9 +427,9 @@ def expire_trial_now(request):
     lic = LicenseService.get_or_initialize_license()
     lic.is_activated = False
     lic.license_type = "TRIAL"
-    lic.trial_hours = 1.0
-    lic.trial_days = 1
-    lic.installed_at = timezone.now() - timedelta(hours=2)
+    lic.trial_hours = 360.0
+    lic.trial_days = 15
+    lic.installed_at = timezone.now() - timedelta(days=16)
     lic.save()
     return LicenseService.get_license_status()
 

@@ -86,12 +86,12 @@ export default function ActivationGuard({ children }: { children: React.ReactNod
                     <h2 className="text-xl sm:text-2xl font-black text-white mb-2">
                         {license?.lock_reason === 'HARDWARE_CHANGED'
                             ? 'تم قفل النظام: تم الكشف عن نقل النسخة إلى جهاز جديد'
-                            : 'انتهت الفترة التجريبية للنظام (ساعة كاملة)'}
+                            : 'انتهت الفترة التجريبية للنظام (15 يوماً)'}
                     </h2>
                     <p className="text-xs sm:text-sm text-gray-400 font-medium mb-6 leading-relaxed">
                         {license?.lock_reason === 'HARDWARE_CHANGED'
                             ? 'تم الكشف عن نقل أو نسخ ملفات وقاعدة بيانات النظام إلى جهاز كمبيوتر آخر مختلف. لحماية أمان البيانات ومنع التكرار غير المصرح به، تم إيقاف النظام تلقائياً. يرجى تفعيل هذه النسخة من جديد بإدخال مفتاح المنتج الخاص بهذا الجهاز.'
-                            : 'لقد استنفدت مدة الساعة التجريبية الممنوحة لك لاختبار النظام. لحماية البيانات واستئناف العمليات اليومية ونقاط البيع، يرجى إدخال مفتاح التفعيل الدائم المخصص لهذا الجهاز.'}
+                            : 'لقد استنفدت مدة الفترة التجريبية (15 يوماً) الممنوحة لك لاختبار النظام. لحماية البيانات واستئناف العمليات اليومية ونقاط البيع، يرجى إدخال مفتاح التفعيل الدائم المخصص لهذا الجهاز.'}
                     </p>
 
                     {/* Machine ID Box */}
@@ -200,7 +200,7 @@ export default function ActivationGuard({ children }: { children: React.ReactNod
                     <div className="flex items-center gap-2 max-w-4xl text-center sm:text-right">
                         <Clock className="w-4 h-4 shrink-0 animate-pulse text-amber-200 hidden sm:inline-block" />
                         <span className="leading-relaxed">
-                            نسخة تجريبية نشطة (ساعة كاملة لاختبار النظام): متبقي لك{' '}
+                            نسخة تجريبية نشطة (فترة تجريبية 15 يوماً لاختبار النظام): متبقي لك{' '}
                             <span className="underline decoration-2 font-mono text-xs sm:text-sm px-2 py-0.5 bg-black/30 rounded-md mx-1 font-black tracking-wider inline-block">
                                 ⏳ {formatCountdown(secondsLeft || license.remaining_trial_seconds || 0)}
                             </span>{' '}

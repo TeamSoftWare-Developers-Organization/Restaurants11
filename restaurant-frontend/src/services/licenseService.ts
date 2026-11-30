@@ -142,10 +142,18 @@ export const licenseService = {
     },
 
     /**
-     * بدء فترة تجريبية مدتها ساعة كاملة لاختبار النظام.
+     * بدء فترة تجريبية مدتها 15 يوماً لاختبار النظام.
+     */
+    startFifteenDaysTrial: async (): Promise<LicenseStatus> => {
+        const response = await api.post<LicenseStatus>('/core/license/trial/start-15days/');
+        return response.data;
+    },
+
+    /**
+     * بدء فترة تجريبية مدتها 15 يوماً (توافقية).
      */
     startOneHourTrial: async (): Promise<LicenseStatus> => {
-        const response = await api.post<LicenseStatus>('/core/license/trial/start-1hour/');
+        const response = await api.post<LicenseStatus>('/core/license/trial/start-15days/');
         return response.data;
     },
 

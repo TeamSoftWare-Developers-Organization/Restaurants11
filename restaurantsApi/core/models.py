@@ -299,15 +299,15 @@ class SystemLicense(models.Model):
     نموذج الترخيص وإدارة مفتاح المنتج والفترة التجريبية للنظام
     """
     LICENSE_TYPE_CHOICES = [
-        ("TRIAL", "فترة تجريبية (ساعة واحدة)"),
+        ("TRIAL", "فترة تجريبية (15 يوماً)"),
         ("LIFETIME", "ترخيص دائم مدى الحياة"),
         ("CLOUD", "ترخيص سحابي غير محدود (Cloud Unlimited)"),
     ]
 
     machine_id = models.CharField(max_length=64, unique=True, verbose_name="معرف الجهاز الفريد (Machine ID)")
     installed_at = models.DateTimeField(default=timezone.now, verbose_name="تاريخ أول تثبيت وتشغيل")
-    trial_days = models.PositiveIntegerField(default=1, verbose_name="عدد الأيام التجريبية")
-    trial_hours = models.FloatField(default=1.0, verbose_name="مدة الفترة التجريبية بالساعات")
+    trial_days = models.PositiveIntegerField(default=15, verbose_name="عدد الأيام التجريبية")
+    trial_hours = models.FloatField(default=360.0, verbose_name="مدة الفترة التجريبية بالساعات")
     is_activated = models.BooleanField(default=False, verbose_name="هل النظام مفعل بصفة دائمة")
     product_key = models.CharField(max_length=64, blank=True, null=True, verbose_name="مفتاح المنتج المسجل")
     activated_at = models.DateTimeField(blank=True, null=True, verbose_name="تاريخ ووقت التفعيل")
@@ -331,7 +331,7 @@ class SystemLicense(models.Model):
         if self.license_type == "CLOUD" or (self.license_type == "LIFETIME" and self.is_activated):
             return 86400 * 3650
         raw_hours = getattr(self, "trial_hours", None)
-        hours = 1.0 if raw_hours is None else max(0.0, float(raw_hours))
+        hours = 360.0 if raw_hours is None else max(0.0, float(raw_hours))
         return int(hours * 3600)
 
     @property
@@ -377,16 +377,20 @@ class SystemLicense(models.Model):
         if secs <= 0:
             return "انتهت التجربة"
 
-        hours = secs // 3600
-        mins = (secs % 3600) // 60
-        rem_secs = secs % 60
+        days = secs // 86400
+        rem_day_secs = secs % 86400
+        hours = rem_day_secs // 3600
+        mins = (rem_day_secs % 3600) // 60
+        rem_secs = rem_day_secs % 60
 
-        match (hours > 0, mins > 0):
-            case (True, _):
+        match (days > 0, hours > 0, mins > 0):
+            case (True, _, _):
+                return f"{days} يوم و {hours} ساعة و {mins} دقيقة"
+            case (False, True, _):
                 return f"{hours} ساعة و {mins} دقيقة و {rem_secs} ثانية"
-            case (False, True):
+            case (False, False, True):
                 return f"{mins} دقيقة و {rem_secs} ثانية"
-            case (False, False):
+            case (False, False, False):
                 return f"{rem_secs} ثانية"
 
     @property
