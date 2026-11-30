@@ -443,108 +443,133 @@ export default function EmployeesPage() {
                             </span>
                         </div>
 
-                        <div className="overflow-x-auto text-sm">
-                            <table className="w-full min-w-[700px] text-right" dir="rtl">
+                        <div className="overflow-x-auto text-sm scrollbar-thin">
+                            <table className="w-full min-w-[1020px] text-right" dir="rtl">
                                 <thead>
-                                    <tr className="bg-gray-50/40 dark:bg-gray-900/20 border-b border-gray-100 dark:border-gray-800/40">
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest">المستخدم</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest">الدور الوظيفي</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest">مواعيد الدوام (البصمة)</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest">الهاتف</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest">الصلاحيات الممنوحة</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest text-center">بصمة الإصبع</th>
-                                        <th className="px-6 py-4 text-gray-400 font-black text-[11px] uppercase tracking-widest text-center">الإجراءات</th>
+                                    <tr className="bg-gray-50/70 dark:bg-gray-900/40 border-b border-gray-100 dark:border-gray-800/50">
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap">المستخدم</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap">الدور الوظيفي</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap">مواعيد الدوام والجزاءات</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap text-center">الهاتف</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap text-center">الصلاحيات الممنوحة</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap text-center">بصمة الإصبع</th>
+                                        <th className="px-4 py-3.5 text-gray-500 dark:text-gray-400 font-black text-[11px] uppercase tracking-wider whitespace-nowrap text-center">الإجراءات</th>
                                     </tr>
                                 </thead>
-                                <tbody className="divide-y divide-gray-50 dark:divide-gray-800/30">
+                                <tbody className="divide-y divide-gray-100/80 dark:divide-gray-800/40">
                                     {isLoading ? (
                                         <tr><td colSpan={7} className="p-8 text-center text-gray-400 font-bold italic">جاري التحميل...</td></tr>
                                     ) : filteredEmployees.length === 0 ? (
                                         <tr><td colSpan={7} className="p-8 text-center text-gray-400 font-bold">لا يوجد مستخدمون مطابقون.</td></tr>
                                     ) : filteredEmployees.map((employee) => {
-                                        const grantedCount = Object.values(employee.permissions || {}).filter(Boolean).length;
+                                        const grantedCount = employee.role === 'manager'
+                                            ? AVAILABLE_PERMISSIONS.length
+                                            : Object.values(employee.permissions || {}).filter(Boolean).length;
+                                        const displayUsername = employee.username?.includes('@')
+                                            ? employee.username
+                                            : `@${employee.username}`;
+                                        const initials = `${(employee.first_name || '?')[0] || ''}${(employee.last_name || '')[0] || ''}`.trim().toUpperCase() || 'U';
 
                                         return (
-                                            <tr key={employee.id} className="hover:bg-gray-50/40 dark:hover:bg-gray-900/20 transition-colors group">
-                                                <td className="px-6 py-4">
-                                                    <div className="font-black text-gray-900 dark:text-gray-200">
-                                                        {employee.first_name} {employee.last_name}
-                                                    </div>
-                                                    <div className="text-[10px] text-gray-400 font-bold opacity-70">
-                                                        @{employee.username}
-                                                    </div>
-                                                </td>
-                                                <td className="px-6 py-4">
-                                                    <span className={`px-2.5 py-1 rounded-lg text-[11px] font-black border ${getRoleBadgeStyle(employee.role)}`}>
-                                                        {getRoleName(employee.role)}
-                                                    </span>
-                                                </td>
-                                                <td className="px-6 py-4 text-xs font-bold">
-                                                    <div className="flex items-center gap-1.5 text-gray-800 dark:text-gray-200 font-mono">
-                                                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                                                        <span>{employee.work_start_time || '09:00'} - {employee.work_end_time || '17:00'}</span>
-                                                    </div>
-                                                    <div className="text-[10px] text-amber-700 dark:text-amber-400 font-bold mt-0.5 space-y-0.5">
-                                                        <div>سماح {employee.late_grace_period_minutes ?? 15}د · خصم تأخير {Number(employee.late_deduction_amount || 0).toLocaleString('ar-LY')} د.ل</div>
-                                                        <div className="text-rose-600 dark:text-rose-400">
-                                                            خصم غياب: {Number(employee.absence_deduction_amount || 0) > 0 ? `${Number(employee.absence_deduction_amount).toLocaleString('ar-LY')} د.ل` : 'راتب اليوم تلقائياً'}
+                                            <tr key={employee.id} className="hover:bg-blue-50/30 dark:hover:bg-gray-900/30 transition-colors group">
+                                                <td className="px-4 py-3.5 whitespace-nowrap">
+                                                    <div className="flex items-center gap-3">
+                                                        <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-50 to-indigo-100 dark:from-blue-950/60 dark:to-indigo-900/40 border border-blue-200/60 dark:border-indigo-800/40 flex items-center justify-center text-xs font-black text-indigo-700 dark:text-indigo-300 shrink-0 shadow-2xs">
+                                                            {initials}
+                                                        </div>
+                                                        <div className="min-w-0">
+                                                            <div className="font-black text-sm text-gray-900 dark:text-gray-100 leading-tight truncate max-w-[180px]">
+                                                                {employee.first_name} {employee.last_name}
+                                                            </div>
+                                                            <div className="text-[11px] text-gray-400 dark:text-gray-500 font-semibold mt-0.5 truncate max-w-[180px] text-right">
+                                                                <span dir="ltr" className="inline-block">{displayUsername}</span>
+                                                            </div>
                                                         </div>
                                                     </div>
                                                 </td>
-                                                <td className="px-6 py-4 font-black text-gray-700 dark:text-gray-300 tabular-nums text-xs">
-                                                    {employee.phone_number || '---'}
+                                                <td className="px-4 py-3.5 whitespace-nowrap">
+                                                    <span className={`inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-black border whitespace-nowrap ${getRoleBadgeStyle(employee.role)}`}>
+                                                        {getRoleName(employee.role)}
+                                                    </span>
                                                 </td>
-                                                <td className="px-6 py-4">
+                                                <td className="px-4 py-3.5">
+                                                    <div className="flex flex-col gap-1.5 min-w-[260px]">
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-gray-100/90 dark:bg-gray-800/70 text-gray-800 dark:text-gray-200 font-mono text-[11px] font-bold border border-gray-200/60 dark:border-gray-700/50 whitespace-nowrap" dir="ltr">
+                                                                <Clock className="w-3 h-3 text-amber-500 shrink-0" />
+                                                                <span>{employee.work_start_time || '09:00'} - {employee.work_end_time || '17:00'}</span>
+                                                            </span>
+                                                            <span className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border border-amber-200/50 dark:border-amber-800/30 text-[10px] font-bold whitespace-nowrap">
+                                                                سماح {employee.late_grace_period_minutes ?? 15} د · تأخير {Number(employee.late_deduction_amount || 0).toLocaleString('ar-LY')} د.ل
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex items-center">
+                                                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-50/80 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border border-rose-200/50 dark:border-rose-800/30 text-[10px] font-bold whitespace-nowrap">
+                                                                خصم غياب: {Number(employee.absence_deduction_amount || 0) > 0 ? `${Number(employee.absence_deduction_amount).toLocaleString('ar-LY')} د.ل` : 'راتب اليوم تلقائياً'}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                                                    {employee.phone_number ? (
+                                                        <span className="font-bold text-gray-700 dark:text-gray-300 tabular-nums text-xs" dir="ltr">
+                                                            {employee.phone_number}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-gray-300 dark:text-gray-600 font-bold text-xs">—</span>
+                                                    )}
+                                                </td>
+                                                <td className="px-4 py-3.5 text-center whitespace-nowrap">
                                                     <button
                                                         type="button"
                                                         onClick={() => handleOpenPermissionsModal(employee)}
-                                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/40 hover:bg-indigo-100/70 transition-all"
+                                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-black bg-indigo-50/90 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/40 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/40 transition-all whitespace-nowrap cursor-pointer"
                                                     >
-                                                        <ShieldCheck className="w-3.5 h-3.5" />
+                                                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                                                         <span>{grantedCount} من {AVAILABLE_PERMISSIONS.length} أقسام</span>
                                                     </button>
                                                 </td>
-                                                <td className="px-6 py-4 text-center">
+                                                <td className="px-4 py-3.5 text-center whitespace-nowrap">
                                                     <button
                                                         type="button"
                                                         onClick={() => handleOpenFingerprintModal(employee)}
-                                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black border transition-all ${
+                                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-black border transition-all whitespace-nowrap cursor-pointer ${
                                                             employee.has_fingerprint
                                                                 ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-200/60 dark:border-emerald-800/40 hover:bg-emerald-100/70'
                                                                 : 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-200/60 dark:border-amber-800/40 hover:bg-amber-100/70'
                                                         }`}
                                                     >
-                                                        <Fingerprint className="w-3.5 h-3.5" />
+                                                        <Fingerprint className="w-3.5 h-3.5 shrink-0" />
                                                         <span>{employee.has_fingerprint ? 'بصمة مسجلة' : 'تسجيل بصمة'}</span>
                                                     </button>
                                                 </td>
-                                                <td className="px-6 py-4">
-                                                    <div className="flex justify-center items-center gap-2">
+                                                <td className="px-4 py-3.5 whitespace-nowrap">
+                                                    <div className="flex justify-center items-center gap-1.5">
                                                         <button
                                                             onClick={() => handleOpenFingerprintModal(employee)}
                                                             title={employee.has_fingerprint ? "تحديث البصمة" : "تسجيل بصمة"}
-                                                            className="p-2 bg-purple-50/60 dark:bg-purple-950/20 text-purple-600 dark:text-purple-400 rounded-xl hover:scale-105 transition-all border border-purple-100 dark:border-purple-900/30"
+                                                            className="w-8 h-8 flex items-center justify-center bg-purple-50/70 dark:bg-purple-950/20 text-purple-600 dark:text-purple-400 rounded-xl hover:bg-purple-100 dark:hover:bg-purple-900/40 hover:scale-105 transition-all border border-purple-200/60 dark:border-purple-900/30 cursor-pointer"
                                                         >
                                                             <Fingerprint className="w-4 h-4" />
                                                         </button>
                                                         <button
                                                             onClick={() => handleOpenPermissionsModal(employee)}
                                                             title="تعديل الصلاحيات"
-                                                            className="p-2 bg-indigo-50/60 dark:bg-indigo-950/20 text-indigo-600 dark:text-indigo-400 rounded-xl hover:scale-105 transition-all border border-indigo-100 dark:border-indigo-900/30"
+                                                            className="w-8 h-8 flex items-center justify-center bg-indigo-50/70 dark:bg-indigo-950/20 text-indigo-600 dark:text-indigo-400 rounded-xl hover:bg-indigo-100 dark:hover:bg-indigo-900/40 hover:scale-105 transition-all border border-indigo-200/60 dark:border-indigo-900/30 cursor-pointer"
                                                         >
                                                             <Key className="w-4 h-4" />
                                                         </button>
                                                         <button
                                                             onClick={() => handleOpenModal(employee)}
                                                             title="تعديل البيانات"
-                                                            className="p-2 bg-blue-50/60 dark:bg-blue-950/20 text-blue-600 dark:text-blue-400 rounded-xl hover:scale-105 transition-all border border-blue-100 dark:border-blue-900/30"
+                                                            className="w-8 h-8 flex items-center justify-center bg-blue-50/70 dark:bg-blue-950/20 text-blue-600 dark:text-blue-400 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900/40 hover:scale-105 transition-all border border-blue-200/60 dark:border-blue-900/30 cursor-pointer"
                                                         >
                                                             <Pencil className="w-4 h-4" />
                                                         </button>
                                                         <button
                                                             onClick={() => handleDelete(employee.id)}
                                                             title="حذف"
-                                                            className="p-2 bg-rose-50/60 dark:bg-rose-950/20 text-rose-600 dark:text-rose-400 rounded-xl hover:scale-105 transition-all border border-rose-100 dark:border-rose-900/30"
+                                                            className="w-8 h-8 flex items-center justify-center bg-rose-50/70 dark:bg-rose-950/20 text-rose-600 dark:text-rose-400 rounded-xl hover:bg-rose-100 dark:hover:bg-rose-900/40 hover:scale-105 transition-all border border-rose-200/60 dark:border-rose-900/30 cursor-pointer"
                                                         >
                                                             <Trash2 className="w-4 h-4" />
                                                         </button>
@@ -593,14 +618,18 @@ export default function EmployeesPage() {
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-gray-50 dark:divide-gray-800/30">
-                                    {employeesData.map(emp => (
+                                    {employeesData.map(emp => {
+                                        const empUsername = emp.username?.includes('@') ? emp.username : `@${emp.username}`;
+                                        return (
                                         <tr key={emp.id} className="hover:bg-gray-50/30 dark:hover:bg-gray-900/20">
                                             <td className="p-3.5 sticky right-0 z-10 bg-card border-l border-gray-50 dark:border-gray-800/40 shadow-[2px_0_4px_rgba(0,0,0,0.02)]">
                                                 <div className="font-black text-gray-900 dark:text-gray-100 truncate max-w-[125px]">{emp.first_name} {emp.last_name}</div>
-                                                <div className="text-[10px] text-gray-400 font-bold truncate max-w-[125px]">@{emp.username}</div>
+                                                <div className="text-[10px] text-gray-400 font-bold truncate max-w-[125px] text-right">
+                                                    <span dir="ltr" className="inline-block">{empUsername}</span>
+                                                </div>
                                             </td>
-                                            <td className="p-3.5 sticky right-[135px] z-10 bg-card border-l border-gray-50 dark:border-gray-800/40 shadow-[2px_0_4px_rgba(0,0,0,0.02)]">
-                                                <span className={`px-2 py-0.5 rounded text-[10px] font-black border ${getRoleBadgeStyle(emp.role)}`}>
+                                            <td className="p-3.5 sticky right-[135px] z-10 bg-card border-l border-gray-50 dark:border-gray-800/40 shadow-[2px_0_4px_rgba(0,0,0,0.02)] whitespace-nowrap">
+                                                <span className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-black border whitespace-nowrap ${getRoleBadgeStyle(emp.role)}`}>
                                                     {getRoleName(emp.role)}
                                                 </span>
                                             </td>
@@ -630,7 +659,8 @@ export default function EmployeesPage() {
                                                 </button>
                                             </td>
                                         </tr>
-                                    ))}
+                                        );
+                                    })}
                                 </tbody>
                             </table>
                         </div>

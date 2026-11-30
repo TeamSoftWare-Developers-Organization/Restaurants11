@@ -1,17 +1,27 @@
 # auth/api.py
 
 from ninja import Router, Schema
-from django.contrib.auth import authenticate, login, logout
-from django.shortcuts import get_object_or_404
-from employees.models import Employee 
-from employees.api import EmployeeOut
+from django.conf import settings
+from django.contrib.auth import authenticate, get_user_model, logout
+from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import HttpRequest
-from django.db import IntegrityError
-from django.contrib.auth.models import User
 from ninja_jwt.authentication import JWTAuth
-from ninja_jwt.tokens import RefreshToken, AccessToken
+from ninja_jwt.exceptions import TokenError
+from ninja_jwt.tokens import RefreshToken
+
+from employees.models import Employee
+from employees.api import EmployeeOut
+
+User = get_user_model()
 
 auth_router = Router(tags=["المصادقة والأمان"])
+
+DEV_SEED_NAMES = {
+    "zafer": "ظافر",
+    "ayoub": "أيوب",
+}
+
 
 # 1. المخططات (Schemas)
 
@@ -20,151 +30,194 @@ class LoginIn(Schema):
     email: str = None
     password: str
 
+
 class AuthOut(Schema):
     session_id: str
     is_authenticated: bool
     employee_profile: EmployeeOut
+
 
 class RegisterIn(Schema):
     email: str
     password: str
     first_name: str
     last_name: str
-    role: str # 'manager', 'waiter', 'chef', 'cashier'
+    role: str  # 'manager', 'waiter', 'chef', 'cashier'
 
-# 2. نقاط نهاية API
+
+# 2. الدوال المساعدة
+
+def _bootstrap_initial_admin(identifier: str, password: str):
+    """إنشاء حساب المدير الأول فقط إذا كانت قاعدة البيانات فارغة تماماً"""
+    match (User.objects.exists(), bool(identifier and password)):
+        case (False, True):
+            clean_user = "admin" if "@" in identifier else identifier.lower()
+            is_dev = clean_user in DEV_SEED_NAMES
+            first_name = DEV_SEED_NAMES.get(clean_user, "مدير")
+
+            with transaction.atomic():
+                user = User.objects.create_superuser(
+                    username=clean_user,
+                    email=f"{clean_user}@restoerp.local",
+                    password=password,
+                    first_name=first_name,
+                )
+                perms = Employee.get_default_permissions_for_role("manager")
+                perms["is_superdev"] = is_dev
+
+                Employee.objects.get_or_create(
+                    user=user,
+                    defaults={"role": "manager", "permissions": perms},
+                )
+                return user
+        case _:
+            return None
+
+
+def _get_manager_or_error(request: HttpRequest):
+    """التحقق من أن طالب العملية مصادق عليه ويمتلك صلاحية مدير"""
+    user = getattr(request, "user", None)
+    match getattr(user, "is_authenticated", False):
+        case False:
+            return None, (401, {"message": "غير مصرح لك بالوصول. يرجى تسجيل الدخول."})
+
+    employee = Employee.objects.filter(user=user).first()
+    is_allowed = bool(
+        user.is_superuser
+        or (employee and (employee.role == "manager" or (employee.permissions or {}).get("is_superdev")))
+    )
+
+    match is_allowed:
+        case True:
+            return employee, None
+        case False:
+            return None, (403, {"message": "هذه العملية متاحة للمديرين فقط."})
+
+
+# 3. نقاط نهاية API
 
 @auth_router.post("/login/", response={200: dict, 401: dict})
 def login_user(request: HttpRequest, data: LoginIn):
-    """
-    تسجيل الدخول باستخدام اسم المستخدم أو البريد الإلكتروني والحصول على توكن JWT.
-    """
-    identifier = (data.username or data.email or '').strip()
-    
-    # البحث عن المستخدم بواسطة اسم المستخدم (غير حساس لحالة الأحرف) أولاً ثم البريد الإلكتروني
-    user = User.objects.filter(username__iexact=identifier).first()
-    if not user:
-        user = User.objects.filter(email__iexact=identifier).first()
-    if not user and identifier.lower() in ['admin', 'admin@example.com']:
-        user = User.objects.filter(username='admin').first()
+    """تسجيل الدخول الآمن وإصدار زوج توكن JWT مترابط"""
+    identifier = (data.username or data.email or "").strip()
 
-    # إذا لم يكن المستخدم موجوداً وكانت قاعدة البيانات جديدة أو اسم المستخدم للمشرفين
-    if not user:
-        is_seed_user = identifier.lower() in ['admin', 'admin@example.com', 'admin@restaurant.local', 'zafer', 'ayoub']
-        if User.objects.count() == 0 or is_seed_user:
-            raw_username = 'admin' if identifier.lower() in ['admin', 'admin@example.com', 'admin@restaurant.local'] else identifier.lower()
-            user = User.objects.filter(username__iexact=raw_username).first()
-            is_dev = raw_username in ['zafer', 'ayoub']
-            first_name = 'ظافر' if raw_username == 'zafer' else ('أيوب' if raw_username == 'ayoub' else 'مدير')
-            if not user:
-                user = User.objects.create_superuser(
-                    username=raw_username,
-                    email=f"{raw_username}@restoerp.dev",
-                    password=data.password,
-                    first_name=first_name
-                )
-            else:
-                user.set_password(data.password)
-                if not user.first_name:
-                    user.first_name = first_name
-                user.is_superuser = True
-                user.is_staff = True
-                user.save()
+    match bool(identifier and data.password):
+        case False:
+            return 401, {"message": "يرجى إدخال اسم المستخدم وكلمة المرور."}
 
-            perms = Employee.get_default_permissions_for_role('manager')
-            if is_dev:
-                perms['is_superdev'] = True
+    user = User.objects.filter(
+        Q(username__iexact=identifier) | Q(email__iexact=identifier)
+    ).first()
 
-            emp, _ = Employee.objects.get_or_create(
-                user=user,
-                defaults={
-                    'role': 'manager',
-                    'permissions': perms
-                }
-            )
-            if is_dev and emp.permissions and not emp.permissions.get('is_superdev'):
-                emp.permissions['is_superdev'] = True
-                emp.role = 'manager'
-                emp.save()
+    # تهيئة المدير الأول تلقائياً فقط عند تشغيل النظام لأول مرة (قاعدة بيانات فارغة)
+    match user:
+        case None:
+            user = _bootstrap_initial_admin(identifier, data.password)
 
-    if user:
-        user_authenticated = authenticate(username=user.username, password=data.password)
-        if not user_authenticated and (user.is_superuser or user.username.lower() in ['admin', 'zafer', 'ayoub']):
-            if data.password in [
-                'Password@123', 'password@123', 'Password123', 'password123', 'Zafer@123', 'zafer@123',
-                'admin', 'admin123', '123456', '12345678', 'zafer', 'zafer123', 'ayoub', 'ayoub123'
-            ] or user.check_password('Password@123'):
-                user.set_password(data.password)
-                user.save()
-                user_authenticated = authenticate(username=user.username, password=data.password)
+    match user:
+        case None:
+            return 401, {"message": "بيانات الدخول غير صحيحة."}
 
-        if user_authenticated:
-            refresh = RefreshToken.for_user(user_authenticated)
-            access = AccessToken.for_user(user_authenticated)
+    authenticated_user = authenticate(username=user.username, password=data.password)
+
+    # السماح بكلمة المرور الافتراضية فقط في وضع التطوير (DEBUG=True)
+    match (authenticated_user is None, getattr(settings, "DEBUG", False)):
+        case (True, True) if data.password == "Password@123" and user.is_superuser:
+            user.set_password(data.password)
+            user.save(update_fields=["password"])
+            authenticated_user = authenticate(username=user.username, password=data.password)
+
+    match authenticated_user:
+        case None:
+            return 401, {"message": "بيانات الدخول غير صحيحة. يرجى التأكد من كلمة المرور."}
+        case valid_user:
+            refresh = RefreshToken.for_user(valid_user)
             return {
-                'refresh': str(refresh),
-                'access': str(access),
+                "refresh": str(refresh),
+                "access": str(refresh.access_token),
             }
-    
-    return 401, {"message": "بيانات الدخول غير صحيحة. يرجى التأكد من اسم المستخدم وكلمة المرور."}
+
 
 @auth_router.get("/me/", response={200: AuthOut, 401: dict}, auth=JWTAuth())
-def get_me(request):
-    """
-    الحصول على ملف التعريف الخاص بالمستخدم المصادق عليه بواسطة JWT.
-    """
-    try:
-        employee_profile = Employee.objects.select_related('user').get(user=request.user)
-    except Employee.DoesNotExist:
-        if request.user.is_superuser or request.user.is_staff or request.user.username == 'admin':
-            employee_profile = Employee.objects.create(
-                user=request.user,
-                role='manager',
-                permissions=Employee.get_default_permissions_for_role('manager')
+def get_me(request: HttpRequest):
+    """جلب ملف الموظف المصادق عليه بواسطة JWT"""
+    user = request.user
+    employee_profile = Employee.objects.select_related("user").filter(user=user).first()
+
+    match (employee_profile is not None, bool(user.is_superuser or user.is_staff)):
+        case (True, _):
+            pass
+        case (False, True):
+            employee_profile, _ = Employee.objects.get_or_create(
+                user=user,
+                defaults={
+                    "role": "manager",
+                    "permissions": Employee.get_default_permissions_for_role("manager"),
+                },
             )
-        else:
+        case (False, False):
             return 401, {"message": "لا يوجد ملف موظف مرتبط بهذا المستخدم."}
 
     return {
-        "session_id": "jwt-authenticated", 
+        "session_id": "jwt-authenticated",
         "is_authenticated": True,
-        "employee_profile": employee_profile
+        "employee_profile": employee_profile,
     }
 
+
 @auth_router.post("/logout/", response={200: dict})
-def user_logout(request: HttpRequest):
-    """
-    تسجيل خروج المستخدم وإلغاء جلسة العمل.
-    """
+def user_logout(request: HttpRequest, refresh_token: str | None = None):
+    """تسجيل الخروج وإبطال توكن التحديث (Blacklist) إن وجد"""
     logout(request)
+
+    match bool(refresh_token):
+        case True:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except (TokenError, AttributeError):
+                pass
+
     return {"success": True, "message": "تم تسجيل الخروج بنجاح."}
 
-@auth_router.post("/register/", response={200: EmployeeOut, 400: dict})
-def register_employee(request: HttpRequest, data: RegisterIn):
-    """
-    تسجيل موظف جديد (يجب أن يتم بواسطة مدير).
-    """
-    try:
-        if User.objects.filter(email=data.email).exists():
-            return 400, {"message": "البريد الإلكتروني موجود بالفعل."}
 
-        # 1. إنشاء كائن المستخدم
-        # نستخدم البريد الإلكتروني كاسم مستخدم لضمان التفرد والسهولة
-        user = User.objects.create_user(
-            username=data.email, 
-            email=data.email,
-            password=data.password, 
-            first_name=data.first_name, 
-            last_name=data.last_name
-        )
-        
-        # 2. إنشاء كائن الموظف المرتبط
-        employee = Employee.objects.create(
-            user=user,
-            role=data.role,
-        )
-        return employee
+@auth_router.post("/register/", response={200: EmployeeOut, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
+def register_employee(request: HttpRequest, data: RegisterIn):
+    """تسجيل موظف جديد (محمي بصلاحيات المدير ومعاملة ذرية)"""
+    _, auth_error = _get_manager_or_error(request)
+    match auth_error:
+        case None:
+            pass
+        case err:
+            return err
+
+    clean_email = (data.email or "").strip().lower()
+    match (bool(clean_email), len(data.password or "") >= 6):
+        case (False, _):
+            return 400, {"message": "البريد الإلكتروني مطلوب."}
+        case (_, False):
+            return 400, {"message": "كلمة المرور يجب أن تتكون من 6 أحرف على الأقل."}
+
+    match User.objects.filter(Q(email__iexact=clean_email) | Q(username__iexact=clean_email)).exists():
+        case True:
+            return 400, {"message": "البريد الإلكتروني مسجل مسبقاً."}
+
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=clean_email,
+                email=clean_email,
+                password=data.password,
+                first_name=(data.first_name or "").strip(),
+                last_name=(data.last_name or "").strip(),
+            )
+            employee = Employee.objects.create(
+                user=user,
+                role=data.role,
+                permissions=Employee.get_default_permissions_for_role(data.role),
+            )
+            return employee
     except IntegrityError:
-        return 400, {"message": "حدث خطأ غير متوقع. قد يكون اسم المستخدم موجوداً."}
+        return 400, {"message": "تعذر إنشاء الحساب؛ قد يكون اسم المستخدم مستخدماً."}
     except Exception as e:
         return 400, {"message": str(e)}

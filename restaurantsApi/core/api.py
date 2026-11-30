@@ -1,10 +1,166 @@
-from ninja import Router, Schema, File, UploadedFile
-from typing import Optional
-from .models import RestaurantSettings
-from ninja_jwt.authentication import JWTAuth
+from datetime import datetime, timedelta
+import hmac
+import io
 import os
+import re
+import socket
+import tempfile
+import threading
+from typing import Optional
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ObjectDoesNotExist
+from django.core.management import call_command
+from django.db import connection, connections, transaction
+from django.utils import timezone
+from ninja import File, Router, Schema, UploadedFile
+from ninja.errors import HttpError
+from ninja_jwt.authentication import JWTAuth
+from PIL import Image, UnidentifiedImageError
+import psycopg2
+from psycopg2 import errors as pg_errors, sql
+from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+
+from .models import RestaurantSettings
 
 core_router = Router(tags=["الإعدادات العامة"])
+executive_router = Router(tags=["الموجز التنفيذي الذكي"])
+license_router = Router(tags=["إدارة التراخيص والتفعيل"])
+
+ALLOWED_LOGO_FORMATS = {"PNG", "JPEG", "WEBP"}
+MAX_LOGO_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB
+DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+RESERVED_PG_DATABASES = {"postgres", "template0", "template1"}
+_PG_SETUP_LOCK = threading.Lock()
+
+ALLOWED_SUPERDEV_USERNAMES = {
+    "zafer",
+    "ayoub",
+    "zafer12",
+    "zafer@restoerp.dev",
+    "ayoub@restoerp.dev",
+    "zafer@admin.com",
+    "zaefrali90@gmail.com",
+}
+
+
+# --- دوال مساعدة آمنة للتحقق والصلاحيات ---
+
+def _get_employee_profile(user):
+    """جلب ملف الموظف بأمان دون الوقوع في استثناء ObjectDoesNotExist"""
+    try:
+        return user.employee_profile
+    except (AttributeError, ObjectDoesNotExist):
+        return None
+
+
+def _require_manager(request) -> None:
+    """التحقق من أن المستخدم مدير أو مشرف عام"""
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    match bool(user and getattr(user, "is_authenticated", False)):
+        case False:
+            raise HttpError(401, "غير مصرح: يرجى تسجيل الدخول أولاً.")
+
+    emp = _get_employee_profile(user)
+    perms = (emp.permissions or {}) if emp else {}
+    is_mgr = bool(
+        user.is_superuser
+        or (emp and (emp.role == "manager" or perms.get("is_superdev") is True))
+    )
+    match is_mgr:
+        case False:
+            raise HttpError(403, "غير مصرح: هذه العملية متاحة لإدارة المطعم فقط.")
+
+
+def is_superdev_user(user) -> bool:
+    """التحقق الصارم من صلاحية المطور الفائق"""
+    match bool(user and getattr(user, "is_authenticated", False)):
+        case False:
+            return False
+
+    uname = (user.username or "").strip().lower()
+    emp = _get_employee_profile(user)
+    has_flag = bool(emp and (emp.permissions or {}).get("is_superdev") is True)
+    return uname in ALLOWED_SUPERDEV_USERNAMES or has_flag
+
+
+def _require_superdev_device(request) -> None:
+    """حارس موحد للتحقق من حساب المطور وجهازه المعتمد"""
+    from core.license_service import is_authorized_superdev_device
+
+    user = getattr(request, "auth", None)
+    match (is_superdev_user(user), is_authorized_superdev_device(request)):
+        case (False, _):
+            raise HttpError(403, "الوصول مرفوض: هذه الميزة مخصصة حصرياً للمطورين الفائقين (SuperDev) فقط.")
+        case (_, False):
+            raise HttpError(403, "الجهاز غير مصرح: صلاحيات SuperDev مقتصرة على الأجهزة المعتمدة فقط.")
+
+
+def _parse_time_str(time_str: Optional[str], default_val: str):
+    """تحويل النص HH:MM إلى كائن datetime.time"""
+    raw = (time_str or default_val).strip()
+    try:
+        return datetime.strptime(raw, "%H:%M").time()
+    except ValueError:
+        raise HttpError(400, f"صيغة الوقت غير صحيحة ({raw})، الصيغة المطلوبة HH:MM.")
+
+
+def _validate_logo_image(file: UploadedFile) -> None:
+    """التحقق من حجم الصورة وبنيتها الفعلية عبر Pillow لمنع الملفات المزيفة"""
+    file_size = getattr(file, "size", None) or 0
+    match (file_size > 0, file_size <= MAX_LOGO_SIZE_BYTES):
+        case (False, _):
+            raise HttpError(400, "الملف المرفوع فارغ.")
+        case (_, False):
+            raise HttpError(400, "حجم الشعار يتجاوز الحد الأقصى المسموح (2 ميجابايت).")
+
+    try:
+        with Image.open(file) as img:
+            img_format = (img.format or "").upper()
+            img.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError):
+        raise HttpError(400, "الملف المرفوع ليس صورة صالحة أو أنه تالف.")
+    finally:
+        file.seek(0)
+
+    match img_format in ALLOWED_LOGO_FORMATS:
+        case False:
+            raise HttpError(400, "صيغة الصورة غير مدعومة. الصيغ المسموحة: PNG, JPG, WEBP.")
+
+
+def _write_env_atomic(env_path, updates: dict[str, str]) -> None:
+    """تحديث ملف .env بطريقة ذرية آمنة دون علامات اقتباس تكسر المحللات"""
+    for k, v in updates.items():
+        if "\n" in v or "\r" in v:
+            raise ValueError(f"قيمة غير صالحة للمتغير {k}: تحتوي على أسطر جديدة.")
+
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines(keepends=True) if env_path.exists() else []
+    new_lines = []
+    seen_keys = set()
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key_part = stripped.split("=", 1)[0].strip()
+            if key_part in updates:
+                new_lines.append(f"{key_part}={updates[key_part]}\n")
+                seen_keys.add(key_part)
+                continue
+        new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in seen_keys:
+            new_lines.append(f"{k}={v}\n")
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=env_path.parent, delete=False) as tmp:
+        tmp.writelines(new_lines)
+        tmp_path = tmp.name
+    os.replace(tmp_path, env_path)
+
+
+# --- مخططات ومسارات الإعدادات العامة ---
 
 class RestaurantSettingsIn(Schema):
     name: str
@@ -46,98 +202,147 @@ class RestaurantSettingsOut(RestaurantSettingsIn):
     logo: Optional[str] = None
 
     @staticmethod
+    def resolve_name(obj):
+        return getattr(obj, "name", None) or "مطعمي"
+
+    @staticmethod
+    def resolve_currency(obj):
+        return getattr(obj, "currency", None) or "د.ل"
+
+    @staticmethod
+    def resolve_tax_rate(obj):
+        return float(getattr(obj, "tax_rate", 0.0) or 0.0)
+
+    @staticmethod
+    def resolve_default_delivery_fee(obj):
+        return float(getattr(obj, "default_delivery_fee", 0.0) or 0.0)
+
+    @staticmethod
+    def resolve_is_delivery_enabled(obj):
+        val = getattr(obj, "is_delivery_enabled", True)
+        return True if val is None else bool(val)
+
+    @staticmethod
     def resolve_default_work_start_time(obj):
-        if getattr(obj, 'default_work_start_time', None):
-            return obj.default_work_start_time.strftime('%H:%M')
-        return "09:00"
+        val = getattr(obj, "default_work_start_time", None)
+        match val:
+            case None:
+                return "09:00"
+            case str():
+                return val
+            case _:
+                return val.strftime("%H:%M")
 
     @staticmethod
     def resolve_default_work_end_time(obj):
-        if getattr(obj, 'default_work_end_time', None):
-            return obj.default_work_end_time.strftime('%H:%M')
-        return "17:00"
+        val = getattr(obj, "default_work_end_time", None)
+        match val:
+            case None:
+                return "17:00"
+            case str():
+                return val
+            case _:
+                return val.strftime("%H:%M")
 
     @staticmethod
     def resolve_default_late_deduction_amount(obj):
-        return float(getattr(obj, 'default_late_deduction_amount', 0.0) or 0.0)
+        return float(getattr(obj, "default_late_deduction_amount", 0.0) or 0.0)
 
     @staticmethod
     def resolve_default_absence_deduction_amount(obj):
-        return float(getattr(obj, 'default_absence_deduction_amount', 0.0) or 0.0)
+        return float(getattr(obj, "default_absence_deduction_amount", 0.0) or 0.0)
 
     @staticmethod
     def resolve_logo(obj):
-        if obj.logo and hasattr(obj.logo, 'url'):
-            return obj.logo.url
-        return None
+        match bool(obj.logo and hasattr(obj.logo, "url")):
+            case True:
+                return obj.logo.url
+            case False:
+                return None
+
 
 @core_router.get("/", response=RestaurantSettingsOut)
 def get_settings(request):
-    """
-    جلب إعدادات المطعم.
-    """
     return RestaurantSettings.load()
 
-@core_router.put("/", response=RestaurantSettingsOut, auth=JWTAuth())
+
+@core_router.put("/", response={200: RestaurantSettingsOut, 400: dict, 403: dict}, auth=JWTAuth())
 def update_settings(request, data: RestaurantSettingsIn):
-    """
-    تحديث إعدادات المطعم (يتطلب صلاحيات).
-    """
-    settings = RestaurantSettings.load()
-    for attr, value in data.dict().items():
-        setattr(settings, attr, value)
-    settings.save()
-    return settings
+    _require_manager(request)
 
-@core_router.post("/logo/", response=RestaurantSettingsOut, auth=JWTAuth())
+    port = 4370 if data.biometric_device_port is None else data.biometric_device_port
+    match (bool((data.name or "").strip()), 0 <= data.tax_rate <= 100, data.default_delivery_fee >= 0, 1 <= port <= 65535):
+        case (False, _, _, _):
+            return 400, {"message": "اسم المطعم لا يمكن أن يكون فارغاً."}
+        case (_, False, _, _):
+            return 400, {"message": "نسبة الضريبة يجب أن تكون بين 0% و 100%."}
+        case (_, _, False, _):
+            return 400, {"message": "رسوم التوصيل لا يمكن أن تكون قيمة سالبة."}
+        case (_, _, _, False):
+            return 400, {"message": "رقم منفذ جهاز البصمة غير صالح (1 - 65535)."}
+
+    payload = data.dict(exclude_unset=True)
+    if "default_work_start_time" in payload:
+        payload["default_work_start_time"] = _parse_time_str(payload["default_work_start_time"], "09:00")
+    if "default_work_end_time" in payload:
+        payload["default_work_end_time"] = _parse_time_str(payload["default_work_end_time"], "17:00")
+
+    with transaction.atomic():
+        obj = RestaurantSettings.load()
+        for attr, value in payload.items():
+            setattr(obj, attr, value)
+        if payload:
+            obj.save(update_fields=list(payload.keys()))
+    return obj
+
+
+@core_router.post("/logo/", response={200: RestaurantSettingsOut, 400: dict, 403: dict}, auth=JWTAuth())
 def upload_logo(request, file: UploadedFile = File(...)):
-    """
-    رفع شعار المطعم.
-    """
-    settings = RestaurantSettings.load()
-    if settings.logo:
-        try:
-            if os.path.isfile(settings.logo.path):
-                os.remove(settings.logo.path)
-        except Exception:
-            pass
-    settings.logo = file
-    settings.save()
-    return settings
+    _require_manager(request)
+    _validate_logo_image(file)
 
-@core_router.delete("/logo/", response=RestaurantSettingsOut, auth=JWTAuth())
+    with transaction.atomic():
+        obj = RestaurantSettings.load()
+        old_storage = obj.logo.storage if obj.logo else None
+        old_name = obj.logo.name if obj.logo else None
+
+        obj.logo = file
+        obj.save(update_fields=["logo"])
+        new_name = obj.logo.name
+
+        if old_storage and old_name and old_name != new_name:
+            transaction.on_commit(lambda: old_storage.delete(old_name))
+
+    return obj
+
+
+@core_router.delete("/logo/", response={200: RestaurantSettingsOut, 403: dict}, auth=JWTAuth())
 def delete_logo(request):
-    """
-    حذف شعار المطعم.
-    """
-    settings = RestaurantSettings.load()
-    if settings.logo:
-        try:
-            if os.path.isfile(settings.logo.path):
-                os.remove(settings.logo.path)
-        except Exception:
-            pass
-        settings.logo = None
-        settings.save()
-    return settings
+    _require_manager(request)
+
+    with transaction.atomic():
+        obj = RestaurantSettings.load()
+        if obj.logo:
+            old_storage = obj.logo.storage
+            old_name = obj.logo.name
+            obj.logo = None
+            obj.save(update_fields=["logo"])
+            if old_storage and old_name:
+                transaction.on_commit(lambda: old_storage.delete(old_name))
+
+    return obj
 
 
-executive_router = Router(tags=["الموجز التنفيذي الذكي"])
+# --- الموجز التنفيذي الذكي ---
 
-@executive_router.get("/ai/executive-brief/")
-@core_router.get("/ai/executive-brief/")
+@executive_router.get("/ai/executive-brief/", auth=JWTAuth())
+@core_router.get("/ai/executive-brief/", auth=JWTAuth())
 def get_executive_brief(request):
-    """
-    الموجز التنفيذي الذكي للإدارة (AI Executive Operations Digest)
-    يسحب المؤشرات الحرجة اللحظية من المخزون، الورديات، الخزينة، المطبخ، الحجوزات والمبيعات
-    ويرجع ملخصاً شاملاً ونقاط تركيز يومية (Actionable Insights).
-    """
     from core.executive_ai import ExecutiveOperationsDigestService
     return ExecutiveOperationsDigestService.generate_digest()
 
 
-# --- نظام التراخيص وتفعيل مفتاح المنتج (License & Activation) ---
-license_router = Router(tags=["إدارة التراخيص والتفعيل"])
+# --- نظام التراخيص وتفعيل مفتاح المنتج ---
 
 class LicenseStatusOut(Schema):
     machine_id: str
@@ -158,50 +363,47 @@ class LicenseStatusOut(Schema):
     is_cloud: bool = False
     lock_reason: Optional[str] = None
 
+
 class LicenseActivateIn(Schema):
     product_key: str
+
 
 class LicenseActivateOut(Schema):
     success: bool
     message: str
     license_status: Optional[LicenseStatusOut] = None
 
+
 @license_router.get("/status/", response=LicenseStatusOut)
 def get_license_status(request):
-    """
-    استرجاع حالة ترخيص النظام، الأيام المتبقية، الـ Machine ID، وهل النظام صالح للعمل.
-    """
     from core.license_service import LicenseService
     return LicenseService.get_license_status()
 
-@license_router.post("/activate/", response=LicenseActivateOut)
-def activate_product_key(request, data: LicenseActivateIn):
-    """
-    تفعيل النظام عبر مفتاح المنتج (Product Key) المطابق لمعرف الجهاز.
-    """
-    from core.license_service import LicenseService
-    success, message, lic = LicenseService.verify_and_activate(data.product_key)
-    
-    status_data = None
-    if lic:
-        status_data = LicenseService.get_license_status()
 
+@license_router.post("/activate/", response={200: LicenseActivateOut, 400: dict})
+def activate_product_key(request, data: LicenseActivateIn):
+    clean_key = (data.product_key or "").strip()
+    match 4 <= len(clean_key) <= 128:
+        case False:
+            return 400, {"message": "صيغة مفتاح التفعيل غير صالحة."}
+
+    from core.license_service import LicenseService
+    success, message, lic = LicenseService.verify_and_activate(clean_key)
     return {
         "success": success,
         "message": message,
-        "license_status": status_data
+        "license_status": LicenseService.get_license_status() if lic else None,
     }
 
-@license_router.post("/trial/start-1hour/", response=LicenseStatusOut)
+
+@license_router.post("/trial/start-1hour/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def start_one_hour_trial(request):
-    """
-    بدء فترة تجريبية جديدة مدتها ساعة كاملة (60 دقيقة) لاختبار النظام
-    """
-    from django.utils import timezone
+    _require_superdev_device(request)
     from core.license_service import LicenseService
+
     lic = LicenseService.get_or_initialize_license()
     lic.is_activated = False
-    lic.license_type = 'TRIAL'
+    lic.license_type = "TRIAL"
     lic.trial_hours = 1.0
     lic.trial_days = 1
     lic.installed_at = timezone.now()
@@ -210,85 +412,46 @@ def start_one_hour_trial(request):
     lic.save()
     return LicenseService.get_license_status()
 
-@license_router.post("/trial/expire-now/", response=LicenseStatusOut)
+
+@license_router.post("/trial/expire-now/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def expire_trial_now(request):
-    """
-    تسريع إنهاء الفترة التجريبية فورياً لاختبار شاشة القفل وتفعيل مفتاح المنتج
-    """
-    from django.utils import timezone
-    from datetime import timedelta
+    _require_superdev_device(request)
     from core.license_service import LicenseService
+
     lic = LicenseService.get_or_initialize_license()
     lic.is_activated = False
-    lic.license_type = 'TRIAL'
+    lic.license_type = "TRIAL"
     lic.trial_hours = 1.0
     lic.trial_days = 1
     lic.installed_at = timezone.now() - timedelta(hours=2)
     lic.save()
     return LicenseService.get_license_status()
 
-@license_router.post("/trial/reactivate-lifetime/", response=LicenseStatusOut)
+
+@license_router.post("/trial/reactivate-lifetime/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def reactivate_lifetime(request):
-    """
-    إعادة تفعيل النظام مدى الحياة (LIFETIME)
-    """
-    from django.utils import timezone
+    _require_superdev_device(request)
     from core.license_service import LicenseService, generate_valid_product_key
+
     lic = LicenseService.get_or_initialize_license()
-    key = generate_valid_product_key(lic.machine_id)
     lic.is_activated = True
-    lic.license_type = 'LIFETIME'
-    lic.product_key = key
+    lic.license_type = "LIFETIME"
+    lic.product_key = generate_valid_product_key(lic.machine_id)
     lic.activated_at = timezone.now()
     lic.save()
     return LicenseService.get_license_status()
 
-@license_router.post("/cloud/activate/", response=LicenseStatusOut)
+
+@license_router.post("/cloud/activate/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def activate_cloud_mode(request):
-    """
-    تفعيل الترخيص السحابي الدائم للنظام (Cloud Mode) دون أي قيود زمنية
-    """
+    _require_superdev_device(request)
     from core.license_service import LicenseService
+
     LicenseService.activate_cloud_license()
     return LicenseService.get_license_status()
 
 
-# --- وحدة المطور الفائق (SuperDev: ظافر وأيوب) الحصرية ---
-
-def is_superdev_user(user) -> bool:
-    """
-    التحقق الصارم من أن المستخدم هو أحد المطورين الفائقين (ظافر أو أيوب).
-    حتى حساب المدير العام (admin) أو أي دور إداري آخر محجوب وممنوع من هذه الصلاحية.
-    """
-    if not user or not user.is_authenticated:
-        return False
-    
-    uname = (user.username or '').strip().lower()
-    
-    # استبعاد صريح لحساب admin العام ولأي حساب غير ظافر وأيوب
-    if uname in ['admin', 'cashier1', 'chef_kds', 'waiter1', 'inventory_mgr']:
-        return False
-
-    # قائمة المعرفات الحصرية للمطورين ظافر وأيوب
-    allowed_superdevs = {
-        'zafer', 'ayoub', 'zafer12', 
-        'zafer@restoerp.dev', 'ayoub@restoerp.dev',
-        'zafer@admin.com', 'zaefrali90@gmail.com'
-    }
-    if uname in allowed_superdevs:
-        return True
-
-    # فحص الاسم الأول أو الصلاحية الخاصة
-    first_name_lower = (user.first_name or '').strip().lower()
-    if first_name_lower in ['ظافر', 'أيوب', 'zafer', 'ayoub']:
-        return True
-
-    if hasattr(user, 'employee_profile') and user.employee_profile.permissions:
-        if user.employee_profile.permissions.get('is_superdev') is True:
-            return True
-
-    return False
-
+# --- وحدة المطور الفائق (SuperDev) ---
 
 class SuperDevCheckOut(Schema):
     is_superdev: bool
@@ -309,33 +472,9 @@ class SuperDevGenerateKeyOut(Schema):
     message: str
 
 
-@license_router.get("/superdev/check/", response={200: SuperDevCheckOut, 403: dict}, auth=JWTAuth())
-def check_superdev_access(request):
-    """
-    فحص صلاحية المطور الفائق (SuperDev).
-    مسموح فقط لـ (ظافر وأيوب) وعلى أجهزتهم المعتمدة حصرياً.
-    محجوب تماماً عن حواسيب العملاء سواء كان الخادم محلياً أو أونلاين.
-    """
-    from core.license_service import is_authorized_superdev_device
-
-    if not is_superdev_user(request.auth):
-        return 403, {"message": "الوصول مرفوض: هذه الميزة مخصصة حصرياً للمطورين الفائقين (SuperDev: ظافر وأيوب) فقط."}
-
-    if not is_authorized_superdev_device(request):
-        return 403, {
-            "message": "الجهاز غير مصرح: زر وصلاحيات SuperDev مقتصرة حصرياً على جهاز ظافر وجهاز أيوب فقط، ومحجوبة تماماً عن هذا الجهاز."
-        }
-
-    dev_name = request.auth.first_name or request.auth.username
-    return {
-        "is_superdev": True,
-        "developer_name": dev_name
-    }
-
-
 class SuperDevAuthorizeDeviceIn(Schema):
     passcode: str
-    developer_name: Optional[str] = "superdev"
+    developer_name: Optional[str] = None
 
 
 class SuperDevAuthorizeDeviceOut(Schema):
@@ -344,55 +483,64 @@ class SuperDevAuthorizeDeviceOut(Schema):
     message: str
 
 
+@license_router.get("/superdev/check/", response={200: SuperDevCheckOut, 403: dict}, auth=JWTAuth())
+def check_superdev_access(request):
+    _require_superdev_device(request)
+    dev_name = request.auth.first_name or request.auth.username
+    return {"is_superdev": True, "developer_name": dev_name}
+
+
 @license_router.post("/superdev/authorize-device/", response={200: SuperDevAuthorizeDeviceOut, 403: dict}, auth=JWTAuth())
 def authorize_superdev_device(request, data: SuperDevAuthorizeDeviceIn):
-    """
-    اعتماد وتوثيق جهاز حاسوب جديد للمطور (ظافر أو أيوب).
-    يتطلب إدخال الرمز السري الفائق وحساب المطور.
-    """
-    if not is_superdev_user(request.auth):
-        return 403, {"message": "الوصول مرفوض: غير مصرح لك بهذا الإجراء."}
+    match is_superdev_user(request.auth):
+        case False:
+            return 403, {"message": "الوصول مرفوض: غير مصرح لك بهذا الإجراء."}
 
     from core.license_service import SUPERDEV_MASTER_PASSCODE, generate_superdev_device_token
-    if data.passcode.strip() != SUPERDEV_MASTER_PASSCODE:
-        return 403, {"message": "رمز المرور السري الخاص بالمطور غير صحيح."}
 
-    dev_name = (data.developer_name or request.auth.username or 'superdev').strip().lower()
+    master_code = (SUPERDEV_MASTER_PASSCODE or "").strip()
+    provided_code = (data.passcode or "").strip()
+    is_valid = bool(master_code) and hmac.compare_digest(
+        provided_code.encode("utf-8"),
+        master_code.encode("utf-8"),
+    )
+
+    match is_valid:
+        case False:
+            return 403, {"message": "رمز المرور السري الخاص بالمطور غير صحيح."}
+
+    dev_name = (request.auth.username or data.developer_name or "superdev").strip().lower()
     token = generate_superdev_device_token(dev_name)
-
     return {
         "success": True,
         "device_token": token,
-        "message": f"تم اعتماد هذا الجهاز رسمياً كجهاز مطور فائق (SuperDev) خاص بـ {dev_name} بنجاح!"
+        "message": f"تم اعتماد هذا الجهاز رسمياً كجهاز مطور فائق (SuperDev) خاص بـ {dev_name} بنجاح!",
     }
 
 
 @license_router.post("/superdev/generate-key/", response={200: SuperDevGenerateKeyOut, 403: dict, 400: dict}, auth=JWTAuth())
 def superdev_generate_product_key(request, data: SuperDevGenerateKeyIn):
-    """
-    توليد كود التفعيل Product Key لأي جهاز حاسوب بواسطة المطورين الفائقين ظافر وأيوب.
-    """
-    from core.license_service import is_authorized_superdev_device
+    _require_superdev_device(request)
 
-    if not is_superdev_user(request.auth) or not is_authorized_superdev_device(request):
-        return 403, {"message": "الوصول مرفوض تماماً: هذه الخاصية مقتصرة حصرياً على جهازي المطورين الفائقين ظافر وأيوب."}
-
-    machine_id = (data.machine_id or '').strip()
-    if not machine_id:
-        return 400, {"message": "يرجى إدخال معرّف الجهاز (Machine ID)."}
+    machine_id = (data.machine_id or "").strip()
+    match bool(machine_id):
+        case False:
+            return 400, {"message": "يرجى إدخال معرّف الجهاز (Machine ID)."}
 
     from core.license_service import generate_valid_product_key
-    key = generate_valid_product_key(machine_id)
 
+    key = generate_valid_product_key(machine_id)
     dev_name = request.auth.get_full_name() or request.auth.username
     return {
         "success": True,
         "machine_id": machine_id.upper(),
         "product_key": key,
         "generated_by": dev_name,
-        "message": f"تم استخراج كود التفعيل بنجاح لجهاز العميل ({data.client_name or machine_id})!"
+        "message": f"تم استخراج كود التفعيل بنجاح لجهاز العميل ({data.client_name or machine_id})!",
     }
 
+
+# --- فحص وتهيئة قاعدة بيانات PostgreSQL ---
 
 class DatabaseStatusOut(Schema):
     engine: str
@@ -406,45 +554,42 @@ class DatabaseStatusOut(Schema):
     message: str
 
 
-@license_router.get("/db-status/", response=DatabaseStatusOut)
+@license_router.get("/db-status/", response=DatabaseStatusOut, auth=JWTAuth())
 def get_database_status(request):
-    """
-    فحص حالة ونوع قاعدة البيانات الحالية (PostgreSQL vs SQLite) ومدى جاهزية السيرفر.
-    """
-    from django.db import connection
-    import socket
+    _require_manager(request)
 
-    engine = connection.settings_dict.get('ENGINE', '')
-    is_postgres = 'postgresql' in engine
-    db_name = connection.settings_dict.get('NAME', '')
-    db_host = connection.settings_dict.get('HOST', '127.0.0.1') or '127.0.0.1'
-    db_port = str(connection.settings_dict.get('PORT', '5432') or '5432')
-    db_user = connection.settings_dict.get('USER', 'postgres') or 'postgres'
+    db_cfg = connection.settings_dict
+    engine = db_cfg.get("ENGINE", "")
+    is_postgres = "postgresql" in engine
+    db_name = str(db_cfg.get("NAME", ""))
+    db_host = db_cfg.get("HOST") or "127.0.0.1"
+    db_port = str(db_cfg.get("PORT") or "5432")
+    db_user = db_cfg.get("USER") or "postgres"
 
     port_open = False
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(1.0)
-        res = sock.connect_ex((db_host, int(db_port)))
-        sock.close()
-        port_open = (res == 0)
-    except Exception:
+        port_num = int(db_port)
+        if 1 <= port_num <= 65535:
+            with socket.create_connection((db_host, port_num), timeout=1.0):
+                port_open = True
+    except (ValueError, TypeError, OSError):
         port_open = False
 
-    if is_postgres:
-        status = "connected_postgres"
-        message = "متصل بنجاح بقاعدة بيانات PostgreSQL الرسمية."
-    elif port_open:
-        status = "postgres_port_detected"
-        message = "تم اكتشاف منفذ خادم PostgreSQL (5432) نشطاً! تأكد من إنشاء قاعدة البيانات restaurant_db وتطبيق migrations."
-    else:
-        status = "sqlite_fallback"
-        message = "يعمل النظام حالياً على قاعدة البيانات المحلية SQLite3 الاحتياطية."
+    match (is_postgres, port_open):
+        case (True, _):
+            status = "connected_postgres"
+            message = "متصل بنجاح بقاعدة بيانات PostgreSQL الرسمية."
+        case (False, True):
+            status = "postgres_port_detected"
+            message = "تم اكتشاف منفذ خادم PostgreSQL (5432) نشطاً! تأكد من إنشاء قاعدة البيانات وتطبيق migrations."
+        case (False, False):
+            status = "sqlite_fallback"
+            message = "يعمل النظام حالياً على قاعدة البيانات المحلية SQLite3 الاحتياطية."
 
     return {
         "engine": "PostgreSQL" if is_postgres else "SQLite3",
         "is_postgres": is_postgres,
-        "db_name": str(db_name),
+        "db_name": db_name,
         "db_host": db_host,
         "db_port": db_port,
         "db_user": db_user,
@@ -457,9 +602,10 @@ def get_database_status(request):
 class AutoSetupPostgresIn(Schema):
     db_name: Optional[str] = "restaurant_db"
     db_user: Optional[str] = "postgres"
-    db_password: Optional[str] = "0918147613a"
+    db_password: str
     db_host: Optional[str] = "127.0.0.1"
     db_port: Optional[str] = "5432"
+    admin_password: Optional[str] = None
 
 
 class AutoSetupPostgresOut(Schema):
@@ -471,150 +617,129 @@ class AutoSetupPostgresOut(Schema):
     engine: str
 
 
-@license_router.post("/superdev/auto-setup-postgres/", response={200: AutoSetupPostgresOut, 400: dict, 403: dict, 500: dict}, auth=JWTAuth())
+@license_router.post(
+    "/superdev/auto-setup-postgres/",
+    response={200: AutoSetupPostgresOut, 400: dict, 403: dict, 409: dict, 500: dict},
+    auth=JWTAuth(),
+)
 def auto_setup_postgres(request, data: AutoSetupPostgresIn):
-    """
-    إنشاء وتهيئة قاعدة بيانات PostgreSQL وتطبيق كافة جداول النظام تلقائياً بنقرة زر واحدة.
-    مخصصة للمطورين الفائقين (ظافر وأيوب) أو الإدارة عند تجهيز حاسوب العميل.
-    """
-    user_auth = request.auth
-    from core.license_service import is_authorized_superdev_device
-    if not is_superdev_user(user_auth) or not is_authorized_superdev_device(request):
-        return 403, {"message": "غير مصرح: هذه الميزة مخصصة حصرياً للمطورين الفائقين (ظافر وأيوب) وعلى أجهزتهم المعتمدة فقط."}
+    _require_superdev_device(request)
 
-    import psycopg2
-    from psycopg2 import sql
-    from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
-    from django.conf import settings
-    from django.db import connections
-    from django.core.management import call_command
-    import io
+    db_name = (data.db_name or "restaurant_db").strip()
+    db_user = (data.db_user or "postgres").strip()
+    db_password = data.db_password
+    db_host = (data.db_host or "127.0.0.1").strip()
+    db_port = str(data.db_port or "5432").strip()
 
-    db_name = (data.db_name or 'restaurant_db').strip()
-    db_user = (data.db_user or 'postgres').strip()
-    db_password = data.db_password if data.db_password is not None else '0918147613a'
-    db_host = (data.db_host or '127.0.0.1').strip()
-    db_port = str(data.db_port or '5432').strip()
+    # 1. التحقق المسبق من جميع المدخلات قبل لمس الخادم أو ملف .env
+    if not DB_IDENTIFIER_RE.match(db_name) or db_name.lower() in RESERVED_PG_DATABASES:
+        return 400, {"message": f"اسم قاعدة البيانات '{db_name}' غير صالح أو محجوز."}
 
-    # 1. الاتصال المباشر بخادم PostgreSQL عبر قاعدة postgres الافتراضية
+    if not DB_IDENTIFIER_RE.match(db_user):
+        return 400, {"message": f"اسم مستخدم قاعدة البيانات '{db_user}' غير صالح."}
+
+    if data.admin_password is not None and len(data.admin_password) < 8:
+        return 400, {"message": "كلمة مرور المدير الافتراضية يجب أن تكون 8 أحرف على الأقل."}
+
     try:
-        conn = psycopg2.connect(
-            dbname='postgres',
-            user=db_user,
-            password=db_password,
-            host=db_host,
-            port=db_port,
-            connect_timeout=5
-        )
-        conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-        cur = conn.cursor()
-    except Exception as e:
-        return 400, {
-            "message": f"تعذر الاتصال بخادم PostgreSQL ({db_host}:{db_port}). يرجى التحقق من تشغيل السيرفر ومن صحة كلمة المرور للمستخدم '{db_user}'. الخطأ: {str(e)}"
-        }
+        port_num = int(db_port)
+        if not (1 <= port_num <= 65535):
+            raise ValueError
+    except ValueError:
+        return 400, {"message": "رقم منفذ PostgreSQL غير صالح."}
 
-    # 2. التحقق من وجود قاعدة البيانات وإنشائها إن لم تكن موجودة
-    db_created = False
+    # 2. منع التنفيذ المتزامن للتهيئة والهجرات
+    if not _PG_SETUP_LOCK.acquire(blocking=False):
+        return 409, {"message": "عملية تهيئة قاعدة البيانات قيد التنفيذ حالياً، يرجى الانتظار."}
+
     try:
-        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,))
-        if not cur.fetchone():
-            cur.execute(
-                sql.SQL("CREATE DATABASE {} WITH OWNER {} ENCODING 'UTF8';").format(
-                    sql.Identifier(db_name),
-                    sql.Identifier(db_user)
-                )
-            )
-            db_created = True
-        cur.close()
-        conn.close()
-    except Exception as e:
         try:
+            conn = psycopg2.connect(
+                dbname="postgres",
+                user=db_user,
+                password=db_password,
+                host=db_host,
+                port=port_num,
+                connect_timeout=5,
+            )
+            conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+        except Exception as e:
+            return 400, {"message": f"تعذر الاتصال بخادم PostgreSQL ({db_host}:{port_num}). الخطأ: {e}"}
+
+        db_created = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,))
+                if not cur.fetchone():
+                    try:
+                        cur.execute(
+                            sql.SQL("CREATE DATABASE {} WITH OWNER {} ENCODING 'UTF8';").format(
+                                sql.Identifier(db_name),
+                                sql.Identifier(db_user),
+                            )
+                        )
+                        db_created = True
+                    except pg_errors.DuplicateDatabase:
+                        db_created = False
+        except Exception as e:
+            return 500, {"message": f"فشل في إنشاء قاعدة البيانات '{db_name}'. الخطأ: {e}"}
+        finally:
             conn.close()
-        except Exception:
-            pass
-        return 500, {
-            "message": f"فشل في إنشاء قاعدة البيانات '{db_name}'. الخطأ: {str(e)}"
+
+        env_path = getattr(settings, "ENV_FILE", settings.BASE_DIR / ".env")
+        try:
+            _write_env_atomic(
+                env_path,
+                {
+                    "USE_POSTGRES": "True",
+                    "DB_NAME": db_name,
+                    "DB_USER": db_user,
+                    "DB_PASSWORD": db_password,
+                    "DB_HOST": db_host,
+                    "DB_PORT": str(port_num),
+                },
+            )
+        except (OSError, ValueError) as e:
+            return 500, {"message": f"تم إنشاء قاعدة البيانات ولكن فشل حفظ ملف الإعدادات .env: {e}"}
+
+        new_db_cfg = {
+            **settings.DATABASES["default"],
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": db_name,
+            "USER": db_user,
+            "PASSWORD": db_password,
+            "HOST": db_host,
+            "PORT": str(port_num),
         }
+        settings.DATABASES["default"] = new_db_cfg
+        connections.databases["default"] = new_db_cfg
+        connections.close_all()
 
-    # 3. حفظ الإعدادات في ملف البيئة .env لضمان البقاء عليها دائماً
-    try:
-        env_path = getattr(settings, 'ENV_FILE', settings.BASE_DIR / '.env')
-        env_lines = []
-        if env_path.exists():
-            with open(env_path, 'r', encoding='utf-8') as f:
-                env_lines = f.readlines()
+        out = io.StringIO()
+        try:
+            call_command("migrate", interactive=False, stdout=out)
+            migration_output = out.getvalue()
+        except Exception as e:
+            return 500, {"message": f"حدث خطأ أثناء تطبيق الهجرات (Migrations): {e}", "details": str(e)}
 
-        env_dict = {
-            'USE_POSTGRES': 'True',
-            'DB_NAME': db_name,
-            'DB_USER': db_user,
-            'DB_PASSWORD': db_password,
-            'DB_HOST': db_host,
-            'DB_PORT': db_port,
+        if data.admin_password:
+            User = get_user_model()
+            if not User.objects.filter(is_superuser=True).exists():
+                User.objects.create_superuser("admin", "admin@restoerp.dev", data.admin_password)
+
+        msg = (
+            f"تم إنشاء وتجهيز قاعدة بيانات PostgreSQL ('{db_name}') وتطبيق كافة جداول النظام بنجاح تام!"
+            if db_created
+            else f"تم التحقق من قاعدة البيانات '{db_name}' وتحديث وتطبيق كافة الجداول بنجاح!"
+        )
+
+        return {
+            "success": True,
+            "db_created": db_created,
+            "db_name": db_name,
+            "message": msg,
+            "details": migration_output,
+            "engine": "PostgreSQL",
         }
-
-        new_lines = []
-        seen_keys = set()
-        for line in env_lines:
-            key_part = line.split('=')[0].strip() if '=' in line else ''
-            if key_part in env_dict:
-                new_lines.append(f"{key_part}={env_dict[key_part]}\n")
-                seen_keys.add(key_part)
-            else:
-                new_lines.append(line)
-        for k, v in env_dict.items():
-            if k not in seen_keys:
-                new_lines.append(f"{k}={v}\n")
-
-        with open(env_path, 'w', encoding='utf-8') as f:
-            f.writelines(new_lines)
-    except Exception as e:
-        print(f"Warning: Could not write .env: {e}")
-
-    # 4. توجيه اتصال دجانغو النشط لقاعدة بيانات PostgreSQL
-    try:
-        settings.DATABASES['default'] = {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': db_name,
-            'USER': db_user,
-            'PASSWORD': db_password,
-            'HOST': db_host,
-            'PORT': db_port,
-        }
-        connections['default'].close()
-    except Exception as e:
-        print(f"Connection update warning: {e}")
-
-    # 5. تطبيق الهجرات وبناء الجداول تلقائياً
-    out = io.StringIO()
-    try:
-        call_command('migrate', interactive=False, stdout=out)
-        migration_output = out.getvalue()
-    except Exception as e:
-        return 500, {
-            "message": f"تم إنشاء قاعدة البيانات بنجاح، لكن حدث خطأ أثناء تطبيق الهجرات (Migrations): {str(e)}",
-            "details": str(e)
-        }
-
-    # 6. التأكد من وجود مستخدم مدير افتراضي
-    try:
-        from django.contrib.auth import get_user_model
-        User = get_user_model()
-        if not User.objects.filter(is_superuser=True).exists():
-            User.objects.create_superuser('admin', 'admin@restoerp.dev', 'admin123')
-    except Exception:
-        pass
-
-    msg = f"تم إنشاء وتجهيز قاعدة بيانات PostgreSQL ('{db_name}') وتطبيق كافة جداول النظام بنجاح تام بنقرة واحدة!" if db_created else f"تم التحقق من قاعدة البيانات '{db_name}' وتحديث وتطبيق كافة الجداول بنجاح!"
-
-    return {
-        "success": True,
-        "db_created": db_created,
-        "db_name": db_name,
-        "message": msg,
-        "details": migration_output,
-        "engine": "PostgreSQL"
-    }
-
-
-
+    finally:
+        _PG_SETUP_LOCK.release()

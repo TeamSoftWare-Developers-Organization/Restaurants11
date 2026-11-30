@@ -311,13 +311,27 @@ def handle_create_purchase_invoice(payload: PurchaseInvoiceIn):
     return {"status": "success", "invoice_id": invoice.id, "total": total_invoice_sum}
 
 
+QTY_PREC = Decimal("0.001")
+MONEY_PREC = Decimal("0.01")
+
+
+def _quantize_qty(val) -> Decimal:
+    return Decimal(str(val or 0)).quantize(QTY_PREC, rounding=ROUND_HALF_UP)
+
+
+def _quantize_money(val: Decimal) -> Decimal:
+    return val.quantize(MONEY_PREC, rounding=ROUND_HALF_UP)
+
+
 def _format_dt(value, fmt: str) -> str:
-    """تنسيق التاريخ بأمان دون جمل if/else"""
+    """تنسيق التاريخ وتحويله للتوقيت المحلي بأمان"""
     match value:
         case None:
             return ""
-        case _:
-            return value.strftime(fmt)
+        case dt if isinstance(dt, datetime) and timezone.is_aware(dt):
+            return timezone.localtime(dt).strftime(fmt)
+        case dt:
+            return dt.strftime(fmt)
 
 
 def _resolve_status(status: str, total: float, paid: float, status_map: dict) -> tuple[str, float]:
@@ -408,24 +422,90 @@ def handle_list_purchase_invoices(limit: int = 100, offset: int = 0):
     return result
 
 
-def handle_create_purchase_return(payload: PurchaseReturnIn):
-    with transaction.atomic():
-        supplier = get_object_or_404(Supplier, id=payload.supplier_id)
-        invoice = None
-        if payload.invoice_id:
-            invoice = PurchaseInvoice.objects.filter(id=payload.invoice_id).first()
+def _normalize_refund_method(method: str | None) -> str:
+    match (method or "").upper():
+        case "CASH" | "CASH_TREASURY":
+            return "CASH"
+        case _:
+            return "DEBT_REDUCTION"
 
-        now_str = timezone.now().strftime("%Y%m%d%H%M%S")
-        ret_num = payload.return_number.strip() if payload.return_number and payload.return_number.strip() else f"RET-{now_str}"
 
-        ret_date = timezone.now().date()
-        if payload.return_date:
+def _parse_return_date(date_str: str | None):
+    match date_str:
+        case None | "":
+            return timezone.now().date()
+        case raw:
             try:
-                ret_date = datetime.strptime(payload.return_date, "%Y-%m-%d").date()
-            except Exception:
-                ret_date = timezone.now().date()
+                return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                raise HttpError(400, "صيغة تاريخ المرتجع غير صحيحة، الصيغة المطلوبة YYYY-MM-DD.")
 
-        norm_refund_method = 'CASH' if payload.refund_method in ['CASH', 'CASH_TREASURY'] else 'DEBT_REDUCTION'
+
+def _settle_return_amount(supplier, return_obj, total_amount: Decimal, method: str) -> None:
+    """تسوية أثر المرتجع مالياً عبر Switch-Case دون ابتلاع أخطاء قاعدة البيانات"""
+    match method:
+        case "DEBT_REDUCTION":
+            current_balance = Decimal(str(supplier.balance or 0))
+            supplier.balance = _quantize_money(current_balance - total_amount)
+            supplier.save(update_fields=["balance"])
+
+        case "CASH":
+            try:
+                from payments.models import TreasuryTransaction
+            except ImportError:
+                return
+
+            TreasuryTransaction.objects.create(
+                amount=total_amount,
+                transaction_type="in",
+                reference_type="refund",
+                reference_id=return_obj.id,
+                description=f"استرداد نقدي لمرتجع مشتريات #{return_obj.return_number} من المورد {supplier.name}",
+            )
+
+
+def handle_create_purchase_return(payload: PurchaseReturnIn):
+    # 1. التحقق المسبق من المدخلات قبل فتح معاملة قاعدة البيانات
+    match payload.items:
+        case []:
+            raise HttpError(400, "لا يمكن إنشاء فاتورة مرتجع فارغة بدون أصناف.")
+
+    ingredient_ids = [item.ingredient_id for item in payload.items]
+    match len(ingredient_ids) == len(set(ingredient_ids)):
+        case False:
+            raise HttpError(400, "يوجد تكرار في أحد الأصناف داخل فاتورة المرتجع.")
+
+    ret_date = _parse_return_date(payload.return_date)
+    norm_refund_method = _normalize_refund_method(payload.refund_method)
+
+    with transaction.atomic():
+        # 2. قفل سجل المورد لمنع تضارب الرصيد
+        supplier = Supplier.objects.select_for_update().filter(id=payload.supplier_id).first()
+        match supplier:
+            case None:
+                raise HttpError(404, "المورد المحدد غير موجود.")
+
+        # 3. التحقق من الفاتورة الأصلية وتبعيتها لنفس المورد
+        invoice = None
+        match payload.invoice_id:
+            case None:
+                pass
+            case inv_id:
+                invoice = PurchaseInvoice.objects.filter(id=inv_id, supplier_id=supplier.id).first()
+                match invoice:
+                    case None:
+                        raise HttpError(400, "فاتورة الشراء المحددة غير موجودة أو لا تتبع لهذا المورد.")
+
+        # 4. جلب وقفل جميع المواد الخام باستعلام واحد
+        ingredients_map = Ingredient.objects.select_for_update().in_bulk(ingredient_ids)
+        missing_ids = set(ingredient_ids) - set(ingredients_map.keys())
+        match bool(missing_ids):
+            case True:
+                raise HttpError(404, f"الأصناف التالية غير موجودة في المخزن: {sorted(missing_ids)}")
+
+        now = timezone.now()
+        raw_ret_num = (payload.return_number or "").strip()
+        ret_num = raw_ret_num or f"RET-{now.strftime('%Y%m%d%H%M%S')}"
 
         return_obj = PurchaseReturn.objects.create(
             return_number=ret_num,
@@ -434,99 +514,142 @@ def handle_create_purchase_return(payload: PurchaseReturnIn):
             refund_method=norm_refund_method,
             reason=payload.reason or "تالف أو غير مطابق للمواصفات",
             return_date=ret_date,
-            status='COMPLETED'
+            status="COMPLETED",
         )
 
-        total_return_sum = 0.0
+        total_return_sum = Decimal("0.00")
+        items_to_create = []
+        ingredients_to_update = []
 
+        # 5. التحقق من الرصيد وتجهيز القوائم في الذاكرة دون استعلامات داخل الحلقة
         for item_data in payload.items:
-            ingredient = get_object_or_404(Ingredient, id=item_data.ingredient_id)
-            item_total = float(item_data.quantity) * float(item_data.unit_price)
-            total_return_sum += item_total
+            ingredient = ingredients_map[item_data.ingredient_id]
+            qty = _quantize_qty(item_data.quantity)
+            unit_price = _quantize_money(Decimal(str(item_data.unit_price or 0)))
 
-            # 1. إنشاء عنصر فاتورة المرتجع
-            PurchaseReturnItem.objects.create(
-                purchase_return=return_obj,
-                ingredient=ingredient,
-                quantity=item_data.quantity,
-                unit_price=Decimal(str(round(item_data.unit_price, 2))),
-                total_price=Decimal(str(round(item_total, 2))),
-                reason=item_data.reason or ""
+            match qty > 0:
+                case False:
+                    raise HttpError(400, f"كمية المرتجع للصنف ({ingredient.name}) يجب أن تكون أكبر من صفر.")
+
+            current_stock = _quantize_qty(ingredient.current_stock)
+            match current_stock >= qty:
+                case False:
+                    raise HttpError(
+                        400,
+                        f"الرصيد الحالي للصنف ({ingredient.name}) هو {current_stock} ولا يكفي لإرجاع {qty}.",
+                    )
+
+            line_total = _quantize_money(qty * unit_price)
+            total_return_sum += line_total
+
+            items_to_create.append(
+                PurchaseReturnItem(
+                    purchase_return=return_obj,
+                    ingredient=ingredient,
+                    quantity=qty,
+                    unit_price=unit_price,
+                    total_price=line_total,
+                    reason=item_data.reason or "",
+                )
             )
 
-            # 2. خصم الكمية المرتجعة من رصيد المخزون
-            new_stock = max(0.0, float(ingredient.current_stock) - float(item_data.quantity))
-            ingredient.current_stock = round(new_stock, 3)
-            ingredient.save()
+            ingredient.current_stock = _quantize_qty(current_stock - qty)
+            ingredients_to_update.append(ingredient)
 
-        # 3. تحديث إجمالي الفاتورة
-        return_obj.total_amount = Decimal(str(round(total_return_sum, 2)))
-        return_obj.save()
+        # 6. الحفظ المجمّع والتسوية المالية
+        PurchaseReturnItem.objects.bulk_create(items_to_create)
+        Ingredient.objects.bulk_update(ingredients_to_update, ["current_stock"])
 
-        # 4. تسوية طريقة الاسترداد
-        if norm_refund_method == 'DEBT_REDUCTION':
-            # خصم من مستحقات المورد المتبقية
-            supplier.balance = Decimal(str(round(float(supplier.balance) - total_return_sum, 2)))
-            supplier.save()
-        elif norm_refund_method == 'CASH':
-            # تسجيل حركة استرجاع نقدي في الخزينة
-            try:
-                from payments.models import TreasuryTransaction
-                TreasuryTransaction.objects.create(
-                    amount=Decimal(str(round(total_return_sum, 2))),
-                    transaction_type='in',
-                    reference_type='refund',
-                    reference_id=return_obj.id,
-                    description=f"استرداد نقدي لمرتجع مشتريات #{return_obj.return_number} من المورد {supplier.name}"
-                )
-            except Exception:
-                pass
+        return_obj.total_amount = total_return_sum
+        return_obj.save(update_fields=["total_amount"])
+
+        _settle_return_amount(supplier, return_obj, total_return_sum, norm_refund_method)
 
         return {
             "status": "success",
             "return_id": return_obj.id,
             "return_number": return_obj.return_number,
-            "total": total_return_sum
+            "total": float(total_return_sum),
         }
 
 
-def handle_list_purchase_returns():
-    returns = PurchaseReturn.objects.select_related('supplier', 'invoice').prefetch_related('items__ingredient').all().order_by('-id')
-    result = []
-    for ret in returns:
-        items = []
-        for item in ret.items.all():
-            items.append({
-                "id": item.id,
-                "ingredient_id": item.ingredient_id,
-                "ingredient_name": item.ingredient.name,
-                "unit": item.ingredient.unit,
-                "unit_display": item.ingredient.get_unit_display() if hasattr(item.ingredient, 'get_unit_display') else item.ingredient.unit,
-                "quantity": float(item.quantity),
-                "unit_price": float(item.unit_price),
-                "total_price": float(item.total_price),
-                "reason": item.reason or "",
-            })
-        result.append({
-            "id": ret.id,
-            "return_number": ret.return_number,
-            "supplier_id": ret.supplier_id,
-            "supplier_name": ret.supplier.name,
-            "supplier_company": ret.supplier.company_name or "",
-            "supplier_phone": ret.supplier.phone,
-            "invoice_id": ret.invoice_id,
-            "invoice_number": ret.invoice.invoice_number if ret.invoice else "",
-            "total_amount": float(ret.total_amount),
-            "refund_method": ret.refund_method,
-            "refund_method_display": dict(PurchaseReturn.REFUND_METHOD_CHOICES).get(ret.refund_method, ret.refund_method),
-            "reason": ret.reason or "",
-            "status": ret.status,
-            "status_display": dict(PurchaseReturn.STATUS_CHOICES).get(ret.status, ret.status),
-            "return_date": ret.return_date.strftime("%Y-%m-%d") if ret.return_date else "",
-            "created_at": ret.created_at.strftime("%Y-%m-%d %H:%M"),
-            "items_count": len(items),
-            "items": items,
+def handle_list_purchase_returns(limit: int = 100, offset: int = 0):
+    # 1. تحضير القواميس مرة واحدة خارج الحلقات
+    refund_map = dict(getattr(PurchaseReturn, "REFUND_METHOD_CHOICES", []))
+    status_map = dict(getattr(PurchaseReturn, "STATUS_CHOICES", []))
+    unit_map = dict(getattr(Ingredient, "UNIT_CHOICES", []))
+
+    # 2. استعلام مسطح لفواتير المرتجعات مع التصفح
+    returns_rows = list(
+        PurchaseReturn.objects
+        .order_by("-id")
+        .values(
+            "id", "return_number", "supplier_id",
+            "supplier__name", "supplier__company_name", "supplier__phone",
+            "invoice_id", "invoice__invoice_number",
+            "total_amount", "refund_method", "reason",
+            "status", "return_date", "created_at"
+        )[offset : offset + limit]
+    )
+
+    match returns_rows:
+        case []:
+            return []
+
+    return_ids = [row["id"] for row in returns_rows]
+    items_by_return = defaultdict(list)
+
+    # 3. استعلام مسطح لبنود المرتجع المرتبطة
+    items_rows = (
+        PurchaseReturnItem.objects
+        .filter(purchase_return_id__in=return_ids)
+        .order_by("id")
+        .values(
+            "id", "purchase_return_id", "ingredient_id",
+            "ingredient__name", "ingredient__unit",
+            "quantity", "unit_price", "total_price", "reason"
+        )
+    )
+
+    for item in items_rows:
+        unit_code = item["ingredient__unit"] or ""
+        items_by_return[item["purchase_return_id"]].append({
+            "id": item["id"],
+            "ingredient_id": item["ingredient_id"],
+            "ingredient_name": item["ingredient__name"] or "مادة محذوفة",
+            "unit": unit_code,
+            "unit_display": unit_map.get(unit_code, unit_code),
+            "quantity": round(float(item["quantity"] or 0), 3),
+            "unit_price": round(float(item["unit_price"] or 0), 2),
+            "total_price": round(float(item["total_price"] or 0), 2),
+            "reason": item["reason"] or "",
         })
+
+    # 4. تجميع النتيجة النهائية بحلقة خطية واحدة
+    result = []
+    for ret in returns_rows:
+        ret_items = items_by_return[ret["id"]]
+        result.append({
+            "id": ret["id"],
+            "return_number": ret["return_number"] or "",
+            "supplier_id": ret["supplier_id"],
+            "supplier_name": ret["supplier__name"] or "مورد غير محدد",
+            "supplier_company": ret["supplier__company_name"] or "",
+            "supplier_phone": ret["supplier__phone"] or "",
+            "invoice_id": ret["invoice_id"],
+            "invoice_number": ret["invoice__invoice_number"] or "",
+            "total_amount": round(float(ret["total_amount"] or 0), 2),
+            "refund_method": ret["refund_method"],
+            "refund_method_display": refund_map.get(ret["refund_method"], ret["refund_method"] or ""),
+            "reason": ret["reason"] or "",
+            "status": ret["status"],
+            "status_display": status_map.get(ret["status"], ret["status"] or ""),
+            "return_date": _format_dt(ret["return_date"], "%Y-%m-%d"),
+            "created_at": _format_dt(ret["created_at"], "%Y-%m-%d %H:%M"),
+            "items_count": len(ret_items),
+            "items": ret_items,
+        })
+
     return result
 
 
@@ -669,18 +792,18 @@ def _resolve_image_url(image_path: str | None, base_url: str) -> str | None:
 
 
 def handle_get_items_for_stocktaking(request=None):
-    # 1. تحضير الثوابت خارج الحلقة لتنفيذها مرة واحدة فقط
     unit_map = dict(getattr(Ingredient, "UNIT_CHOICES", []))
     base_url = _resolve_base_url(request)
 
-    # 2. جلب الحقول المطلوبة فقط كقواميس خفيفة (بدون بناء كائنات ORM)
-    ingredients_rows = (
-        Ingredient.objects
-        .order_by("name")
-        .values(
-            "id", "name", "current_stock", "unit",
-            "cost_per_unit", "reorder_level", "image", "last_updated"
-        )
+    queryset = Ingredient.objects.order_by("name")
+    # تصفية الأصناف النشطة فقط إذا كان النموذج يدعم الحذف الناعم (is_active)
+    match hasattr(Ingredient, "is_active"):
+        case True:
+            queryset = queryset.filter(is_active=True)
+
+    ingredients_rows = queryset.values(
+        "id", "name", "current_stock", "unit",
+        "cost_per_unit", "reorder_level", "image", "last_updated"
     )
 
     result = []
@@ -695,26 +818,14 @@ def handle_get_items_for_stocktaking(request=None):
             "current_stock": round(raw_stock, 3),
             "unit": unit_code,
             "unit_display": unit_map.get(unit_code, unit_code),
-            "cost_per_unit": raw_cost,
+            "cost_per_unit": round(raw_cost, 2),
             "total_value": round(raw_stock * raw_cost, 2),
-            "reorder_level": float(ing["reorder_level"] or 0),
+            "reorder_level": round(float(ing["reorder_level"] or 0), 3),
             "image": _resolve_image_url(ing["image"], base_url),
             "last_updated": _format_dt(ing["last_updated"], "%Y-%m-%d %H:%M"),
         })
 
     return result
-
-
-QTY_PREC = Decimal("0.001")
-MONEY_PREC = Decimal("0.01")
-
-
-def _quantize_qty(val) -> Decimal:
-    return Decimal(str(val or 0)).quantize(QTY_PREC, rounding=ROUND_HALF_UP)
-
-
-def _quantize_money(val: Decimal) -> Decimal:
-    return val.quantize(MONEY_PREC, rounding=ROUND_HALF_UP)
 
 
 def _classify_variance(diff: Decimal) -> tuple[str, int, int, int]:
