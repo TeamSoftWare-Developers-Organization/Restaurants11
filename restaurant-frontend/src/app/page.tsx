@@ -15,6 +15,8 @@ import { useRouter } from 'next/navigation';
 import { orderService } from '@/services/orderService';
 import { employeeService } from '@/services/employeeService';
 import AIAnomalyWidget from '@/components/dashboard/AIAnomalyWidget';
+import ExecutiveReportsModal from '@/components/dashboard/ExecutiveReportsModal';
+import { FileText } from 'lucide-react';
 
 export default function Dashboard() {
   const { isLoggedIn, user } = useAuthStore();
@@ -27,6 +29,7 @@ export default function Dashboard() {
     { label: 'الموظفون', value: '0', trend: '0%', isPositive: true, icon: Users, bgColor: 'bg-blue-500/10', iconColor: 'text-blue-500' },
   ]);
   const [recentOrders, setRecentOrders] = useState<any[]>([]);
+  const [showReportsModal, setShowReportsModal] = useState(false);
 
   useEffect(() => {
     setIsClient(true);
@@ -120,12 +123,16 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
-            <button className="flex-1 sm:flex-none bg-card dark:bg-card text-gray-600 dark:text-gray-400 border border-gray-100 dark:border-gray-800/40 px-4 sm:px-5 py-2 rounded-xl shadow-xs hover:bg-gray-50 dark:hover:bg-gray-900/40 transition-all font-bold text-xs">
-              التقارير
+            <button
+              onClick={() => setShowReportsModal(true)}
+              className="flex-1 sm:flex-none bg-card dark:bg-card text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-800/80 px-4 sm:px-5 py-2 rounded-xl shadow-xs hover:bg-gray-100 dark:hover:bg-gray-800 transition-all font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-indigo-500" />
+              <span>التقارير</span>
             </button>
             <button
               onClick={() => router.push('/pos')}
-              className="flex-1 sm:flex-none bg-indigo-600 hover:bg-indigo-700 text-white px-4 sm:px-5 py-2 rounded-xl shadow-lg shadow-indigo-600/15 transition-all font-black text-xs flex items-center justify-center gap-2"
+              className="flex-1 sm:flex-none bg-indigo-600 hover:bg-indigo-700 text-white px-4 sm:px-5 py-2 rounded-xl shadow-lg shadow-indigo-600/15 transition-all font-black text-xs flex items-center justify-center gap-2 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               طلب سريع
@@ -241,6 +248,12 @@ export default function Dashboard() {
           </section>
         </div>
       </main>
+
+      {/* Executive Sales & Operations Reports Modal */}
+      <ExecutiveReportsModal
+        isOpen={showReportsModal}
+        onClose={() => setShowReportsModal(false)}
+      />
     </div>
   );
 }
