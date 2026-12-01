@@ -1,18 +1,105 @@
-from ninja import Router, Schema
-from typing import List, Optional
-from decimal import Decimal
+from collections import defaultdict
 from datetime import datetime
-from django.shortcuts import get_object_or_404
-from django.db import transaction
-from django.db.models import Sum, F
-from django.utils import timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import List, Optional
 
-from .models import ZakatCalculation, ZakatDisbursement
+from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
+from django.db.models.functions import Coalesce
+from django.utils import timezone
+from ninja import Router, Schema
+from ninja.errors import HttpError
+from ninja_jwt.authentication import JWTAuth
+
 from inventory.models import Ingredient, Supplier
-from payments.models import TreasuryTransaction, Payment
-from employees.models import Employee
+from payments.models import Payment, TreasuryTransaction
+from .models import ZakatCalculation, ZakatDisbursement
 
 zakat_router = Router(tags=["الزكاة"])
+
+MONEY_PREC = Decimal("0.01")
+PCT_PREC = Decimal("0.001")
+NISAB_GOLD_GRAMS = Decimal("85")
+DEFAULT_GOLD_PRICE = Decimal("380.00")
+
+
+# --- دوال مساعدة آمنة ---
+
+def _require_manager(request) -> None:
+    """التحقق من أن طالب العملية مدير أو مشرف عام"""
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    match bool(user and getattr(user, "is_authenticated", False)):
+        case False:
+            raise HttpError(401, "غير مصرح: يرجى تسجيل الدخول أولاً.")
+
+    try:
+        emp = user.employee_profile
+    except (AttributeError, ObjectDoesNotExist):
+        emp = None
+
+    perms = (emp.permissions or {}) if emp else {}
+    is_mgr = bool(
+        user.is_superuser
+        or (emp and (emp.role == "manager" or perms.get("is_superdev") is True))
+    )
+    match is_mgr:
+        case False:
+            raise HttpError(403, "غير مصرح: قسم حسابات وإخراج الزكاة متاح لإدارة المطعم فقط.")
+
+
+def _q_money(val) -> Decimal:
+    match val:
+        case None | "":
+            return Decimal("0.00")
+        case Decimal() as d:
+            return d.quantize(MONEY_PREC, rounding=ROUND_HALF_UP)
+        case _:
+            try:
+                return Decimal(str(val).strip()).quantize(MONEY_PREC, rounding=ROUND_HALF_UP)
+            except (InvalidOperation, ValueError):
+                return Decimal("0.00")
+
+
+def _parse_date_or_today(date_str: Optional[str]):
+    match date_str:
+        case None | "":
+            return timezone.localdate()
+        case raw:
+            try:
+                return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                raise HttpError(400, f"صيغة التاريخ غير صحيحة ({raw})، الصيغة المطلوبة YYYY-MM-DD.")
+
+
+def _format_dt(value, fmt: str) -> str:
+    match value:
+        case None:
+            return ""
+        case dt if isinstance(dt, datetime) and timezone.is_aware(dt):
+            return timezone.localtime(dt).strftime(fmt)
+        case dt:
+            return dt.strftime(fmt)
+
+
+def _resolve_zakat_rate(year_type: str) -> tuple[str, Decimal]:
+    """تحديد نوع الحول ونسبة الزكاة الشرعية عبر Switch-Case"""
+    match (year_type or "HIJRI").strip().upper():
+        case "HIJRI":
+            return "HIJRI", Decimal("2.500")
+        case "GREGORIAN":
+            return "GREGORIAN", Decimal("2.577")
+        case invalid:
+            raise HttpError(400, f"نوع الحول غير مدعوم ({invalid}). القيم المسموحة: HIJRI أو GREGORIAN.")
+
+
+def _get_currency() -> str:
+    try:
+        from core.models import RestaurantSettings
+        return RestaurantSettings.load().currency or "د.ل"
+    except Exception:
+        return "د.ل"
+
 
 # --- Schemas ---
 
@@ -32,10 +119,11 @@ class LiveSummaryOut(Schema):
     gregorian_zakat_due: float
     currency: str
 
+
 class ZakatCalculationIn(Schema):
     title: str
     date_calculated: Optional[str] = None
-    year_type: str = "HIJRI" # HIJRI or GREGORIAN
+    year_type: str = "HIJRI"
     gold_gram_price: float
     cash_in_hand: float
     cash_in_bank: float = 0.0
@@ -47,6 +135,7 @@ class ZakatCalculationIn(Schema):
     other_liabilities: float = 0.0
     notes: Optional[str] = None
 
+
 class ZakatDisbursementIn(Schema):
     zakat_calc_id: int
     amount: float
@@ -57,6 +146,7 @@ class ZakatDisbursementIn(Schema):
     notes: Optional[str] = None
     record_in_treasury: bool = True
 
+
 class DisbursementOut(Schema):
     id: int
     amount: float
@@ -66,6 +156,7 @@ class DisbursementOut(Schema):
     payment_method: str
     notes: Optional[str] = None
     created_at: str
+
 
 class ZakatCalculationOut(Schema):
     id: int
@@ -95,47 +186,60 @@ class ZakatCalculationOut(Schema):
     created_at: str
     disbursements: List[DisbursementOut]
 
+
 # --- Endpoints ---
 
-@zakat_router.get("/live-summary/", response=LiveSummaryOut)
+@zakat_router.get("/live-summary/", response={200: LiveSummaryOut, 401: dict, 403: dict}, auth=JWTAuth())
 def get_live_zakat_summary(request):
-    """
-    سحب البيانات المالية اللحظية من النظام لحساب الزكاة آلياً.
-    """
-    # 1. السيولة في الخزينة
-    inflows = TreasuryTransaction.objects.filter(transaction_type='in').aggregate(Sum('amount'))['amount__sum'] or Decimal('0.00')
-    outflows = TreasuryTransaction.objects.filter(transaction_type='out').aggregate(Sum('amount'))['amount__sum'] or Decimal('0.00')
-    cash_in_hand = max(Decimal('0.00'), inflows - outflows)
+    """سحب البيانات المالية اللحظية عبر تجميع SQL مباشر بدون حلقات في الذاكرة"""
+    _require_manager(request)
 
-    # 2. تقييم المخزون الحالي (كمية * متوسط التكلفة)
-    ingredients = Ingredient.objects.all()
-    inventory_val = Decimal('0.00')
-    for ing in ingredients:
-        if ing.current_stock > 0 and ing.cost_per_unit > 0:
-            inventory_val += Decimal(str(round(float(ing.current_stock) * float(ing.cost_per_unit), 2)))
+    # 1. السيولة في الخزينة باستعلام واحد مجمّع
+    treasury_agg = TreasuryTransaction.objects.aggregate(
+        total_in=Coalesce(Sum("amount", filter=Q(transaction_type="in")), Decimal("0.00")),
+        total_out=Coalesce(Sum("amount", filter=Q(transaction_type="out")), Decimal("0.00")),
+    )
+    cash_in_hand = _q_money(max(Decimal("0.00"), treasury_agg["total_in"] - treasury_agg["total_out"]))
 
-    # 3. مستحقات الموردين (ديون علينا)
-    supplier_debts = Supplier.objects.aggregate(Sum('balance'))['balance__sum'] or Decimal('0.00')
-    accounts_payable = max(Decimal('0.00'), supplier_debts)
+    # 2. تقييم المخزون الحالي مباشرة في قاعدة البيانات بدون حلقة for
+    inv_agg = Ingredient.objects.filter(
+        current_stock__gt=0,
+        cost_per_unit__gt=0,
+    ).aggregate(
+        total_val=Coalesce(
+            Sum(
+                ExpressionWrapper(
+                    F("current_stock") * F("cost_per_unit"),
+                    output_field=DecimalField(max_digits=18, decimal_places=4),
+                )
+            ),
+            Decimal("0.00"),
+        )
+    )
+    inventory_val = _q_money(inv_agg["total_val"])
 
-    # 4. ديون العملاء المرجوة السداد (لنا عند الغير)
-    debt_payments = Payment.objects.filter(payment_method='debt').aggregate(Sum('amount'))['amount__sum'] or Decimal('0.00')
-    accounts_receivable = debt_payments
+    # 3. مستحقات الموردين
+    supplier_debts = Supplier.objects.aggregate(
+        total=Coalesce(Sum("balance", filter=Q(balance__gt=0)), Decimal("0.00"))
+    )["total"]
+    accounts_payable = _q_money(supplier_debts)
 
-    # 5. التزامات رواتب ومصروفات مستحقة
-    accrued_expenses = Decimal('0.00')
+    # 4. ديون العملاء المرجوة السداد
+    debt_payments = Payment.objects.filter(payment_method="debt").aggregate(
+        total=Coalesce(Sum("amount"), Decimal("0.00"))
+    )["total"]
+    accounts_receivable = _q_money(max(Decimal("0.00"), debt_payments))
 
-    # 6. النصاب بسعر الذهب (افتراضي 380 د.ل لجرام الذهب 24k)
-    gold_price = Decimal('380.00')
-    nisab = Decimal('85') * gold_price # 85 جرام ذهب
+    accrued_expenses = Decimal("0.00")
+    gold_price = DEFAULT_GOLD_PRICE
+    nisab = _q_money(NISAB_GOLD_GRAMS * gold_price)
 
-    # الحسابات الإجمالية
-    total_assets = cash_in_hand + inventory_val + accounts_receivable
-    total_liabilities = accounts_payable + accrued_expenses
-    net_base = max(Decimal('0.00'), total_assets - total_liabilities)
+    total_assets = _q_money(cash_in_hand + inventory_val + accounts_receivable)
+    total_liabilities = _q_money(accounts_payable + accrued_expenses)
+    net_base = _q_money(max(Decimal("0.00"), total_assets - total_liabilities))
 
-    hijri_due = Decimal(str(round(float(net_base) * 0.025, 2)))
-    gregorian_due = Decimal(str(round(float(net_base) * 0.02577, 2)))
+    hijri_due = _q_money(net_base * Decimal("0.025"))
+    gregorian_due = _q_money(net_base * Decimal("0.02577"))
 
     return {
         "cash_in_hand": float(cash_in_hand),
@@ -151,214 +255,270 @@ def get_live_zakat_summary(request):
         "net_zakat_base": float(net_base),
         "hijri_zakat_due": float(hijri_due),
         "gregorian_zakat_due": float(gregorian_due),
-        "currency": "د.ل"
+        "currency": _get_currency(),
     }
 
 
-@zakat_router.get("/calculations/", response=List[ZakatCalculationOut])
-def list_zakat_calculations(request):
-    """
-    عرض قائمة حسابات الزكاة المسجلة والمؤرشفة.
-    """
-    calcs = ZakatCalculation.objects.prefetch_related('disbursements').all().order_by('-id')
+@zakat_router.get("/calculations/", response={200: List[ZakatCalculationOut], 401: dict, 403: dict}, auth=JWTAuth())
+def list_zakat_calculations(request, limit: int = 50, offset: int = 0):
+    """عرض قائمة حسابات الزكاة المسجلة باستعلامين مسطحين دون كائنات ORM ثقيلة"""
+    _require_manager(request)
+
+    calcs_rows = list(
+        ZakatCalculation.objects
+        .order_by("-id")
+        .values(
+            "id", "title", "date_calculated", "year_type",
+            "gold_gram_price", "nisab_threshold", "is_nisab_reached",
+            "cash_in_hand", "cash_in_bank", "inventory_value",
+            "accounts_receivable", "other_zakatable_assets", "total_assets",
+            "accounts_payable", "accrued_expenses", "other_liabilities",
+            "total_liabilities", "net_zakat_base", "zakat_percentage",
+            "zakat_due", "zakat_paid", "status", "notes", "created_at"
+        )[offset : offset + limit]
+    )
+
+    match calcs_rows:
+        case []:
+            return []
+
+    calc_ids = [row["id"] for row in calcs_rows]
+    disbs_by_calc = defaultdict(list)
+
+    disbs_rows = (
+        ZakatDisbursement.objects
+        .filter(zakat_calc_id__in=calc_ids)
+        .order_by("-disbursed_at", "-id")
+        .values(
+            "id", "zakat_calc_id", "amount", "recipient_category",
+            "recipient_name", "disbursed_at", "payment_method",
+            "notes", "created_at"
+        )
+    )
+
+    for d in disbs_rows:
+        disbs_by_calc[d["zakat_calc_id"]].append({
+            "id": d["id"],
+            "amount": float(_q_money(d["amount"])),
+            "recipient_category": d["recipient_category"] or "",
+            "recipient_name": d["recipient_name"] or "",
+            "disbursed_at": _format_dt(d["disbursed_at"], "%Y-%m-%d"),
+            "payment_method": d["payment_method"] or "",
+            "notes": d["notes"] or "",
+            "created_at": _format_dt(d["created_at"], "%Y-%m-%d %H:%M"),
+        })
+
     results = []
-    for c in calcs:
-        disbs = []
-        for d in c.disbursements.all():
-            disbs.append({
-                "id": d.id,
-                "amount": float(d.amount),
-                "recipient_category": d.recipient_category,
-                "recipient_name": d.recipient_name or "",
-                "disbursed_at": d.disbursed_at.strftime("%Y-%m-%d"),
-                "payment_method": d.payment_method,
-                "notes": d.notes or "",
-                "created_at": d.created_at.strftime("%Y-%m-%d %H:%M"),
-            })
-        
-        remaining = max(0.0, float(c.zakat_due) - float(c.zakat_paid))
+    for c in calcs_rows:
+        due_dec = _q_money(c["zakat_due"])
+        paid_dec = _q_money(c["zakat_paid"])
+        remaining_dec = _q_money(max(Decimal("0.00"), due_dec - paid_dec))
 
         results.append({
-            "id": c.id,
-            "title": c.title,
-            "date_calculated": c.date_calculated.strftime("%Y-%m-%d"),
-            "year_type": c.year_type,
-            "gold_gram_price": float(c.gold_gram_price),
-            "nisab_threshold": float(c.nisab_threshold),
-            "is_nisab_reached": c.is_nisab_reached,
-            "cash_in_hand": float(c.cash_in_hand),
-            "cash_in_bank": float(c.cash_in_bank),
-            "inventory_value": float(c.inventory_value),
-            "accounts_receivable": float(c.accounts_receivable),
-            "other_zakatable_assets": float(c.other_zakatable_assets),
-            "total_assets": float(c.total_assets),
-            "accounts_payable": float(c.accounts_payable),
-            "accrued_expenses": float(c.accrued_expenses),
-            "other_liabilities": float(c.other_liabilities),
-            "total_liabilities": float(c.total_liabilities),
-            "net_zakat_base": float(c.net_zakat_base),
-            "zakat_percentage": float(c.zakat_percentage),
-            "zakat_due": float(c.zakat_due),
-            "zakat_paid": float(c.zakat_paid),
-            "remaining_due": round(remaining, 2),
-            "status": c.status,
-            "notes": c.notes or "",
-            "created_at": c.created_at.strftime("%Y-%m-%d %H:%M"),
-            "disbursements": disbs
+            "id": c["id"],
+            "title": c["title"] or "",
+            "date_calculated": _format_dt(c["date_calculated"], "%Y-%m-%d"),
+            "year_type": c["year_type"],
+            "gold_gram_price": float(_q_money(c["gold_gram_price"])),
+            "nisab_threshold": float(_q_money(c["nisab_threshold"])),
+            "is_nisab_reached": bool(c["is_nisab_reached"]),
+            "cash_in_hand": float(_q_money(c["cash_in_hand"])),
+            "cash_in_bank": float(_q_money(c["cash_in_bank"])),
+            "inventory_value": float(_q_money(c["inventory_value"])),
+            "accounts_receivable": float(_q_money(c["accounts_receivable"])),
+            "other_zakatable_assets": float(_q_money(c["other_zakatable_assets"])),
+            "total_assets": float(_q_money(c["total_assets"])),
+            "accounts_payable": float(_q_money(c["accounts_payable"])),
+            "accrued_expenses": float(_q_money(c["accrued_expenses"])),
+            "other_liabilities": float(_q_money(c["other_liabilities"])),
+            "total_liabilities": float(_q_money(c["total_liabilities"])),
+            "net_zakat_base": float(_q_money(c["net_zakat_base"])),
+            "zakat_percentage": float(Decimal(str(c["zakat_percentage"] or 0)).quantize(PCT_PREC)),
+            "zakat_due": float(due_dec),
+            "zakat_paid": float(paid_dec),
+            "remaining_due": float(remaining_dec),
+            "status": c["status"],
+            "notes": c["notes"] or "",
+            "created_at": _format_dt(c["created_at"], "%Y-%m-%d %H:%M"),
+            "disbursements": disbs_by_calc[c["id"]],
         })
+
     return results
 
 
-@zakat_router.post("/calculations/", response=ZakatCalculationOut)
+@zakat_router.post("/calculations/", response={200: ZakatCalculationOut, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def create_zakat_calculation(request, payload: ZakatCalculationIn):
-    """
-    حفظ وتثبيت حسبة زكاة جديدة.
-    """
+    """حفظ وتثبيت حسبة زكاة جديدة بدقة Decimal كاملة"""
+    _require_manager(request)
+
+    clean_title = (payload.title or "").strip()
+    match bool(clean_title):
+        case False:
+            return 400, {"message": "يرجى إدخال عنوان لحسبة الزكاة."}
+
+    year_type, pct = _resolve_zakat_rate(payload.year_type)
+    calc_date = _parse_date_or_today(payload.date_calculated)
+
+    gold_price = _q_money(payload.gold_gram_price)
+    cash_hand = _q_money(payload.cash_in_hand)
+    cash_bank = _q_money(payload.cash_in_bank)
+    inv_val = _q_money(payload.inventory_value)
+    receivables = _q_money(payload.accounts_receivable)
+    other_assets = _q_money(payload.other_zakatable_assets)
+    payables = _q_money(payload.accounts_payable)
+    accrued = _q_money(payload.accrued_expenses)
+    other_liab = _q_money(payload.other_liabilities)
+
+    monetary_fields = (
+        gold_price, cash_hand, cash_bank, inv_val,
+        receivables, other_assets, payables, accrued, other_liab
+    )
+    match any(val < Decimal("0.00") for val in monetary_fields):
+        case True:
+            return 400, {"message": "القيم المالية وسعر الذهب لا يمكن أن تكون قيماً سالبة."}
+
+    total_assets = _q_money(cash_hand + cash_bank + inv_val + receivables + other_assets)
+    total_liabilities = _q_money(payables + accrued + other_liab)
+    net_base = _q_money(max(Decimal("0.00"), total_assets - total_liabilities))
+    nisab = _q_money(NISAB_GOLD_GRAMS * gold_price)
+    is_nisab = net_base >= nisab if nisab > Decimal("0.00") else True
+    due = _q_money(net_base * (pct / Decimal("100"))) if is_nisab else Decimal("0.00")
+
     with transaction.atomic():
-        # الأصول
-        total_assets = (
-            payload.cash_in_hand
-            + payload.cash_in_bank
-            + payload.inventory_value
-            + payload.accounts_receivable
-            + payload.other_zakatable_assets
-        )
-
-        # الخصوم
-        total_liabilities = (
-            payload.accounts_payable
-            + payload.accrued_expenses
-            + payload.other_liabilities
-        )
-
-        # صافي الوعاء
-        net_base = max(0.0, total_assets - total_liabilities)
-
-        # النصاب
-        nisab = 85.0 * payload.gold_gram_price
-        is_nisab = net_base >= nisab if nisab > 0 else True
-
-        # النسبة
-        pct = 2.577 if payload.year_type == "GREGORIAN" else 2.500
-        due = round(net_base * (pct / 100.0), 2) if is_nisab else 0.0
-
-        calc_date = timezone.now().date()
-        if payload.date_calculated:
-            try:
-                calc_date = datetime.strptime(payload.date_calculated, "%Y-%m-%d").date()
-            except Exception:
-                pass
-
         calc = ZakatCalculation.objects.create(
-            title=payload.title,
+            title=clean_title,
             date_calculated=calc_date,
-            year_type=payload.year_type,
-            gold_gram_price=Decimal(str(round(payload.gold_gram_price, 2))),
-            nisab_threshold=Decimal(str(round(nisab, 2))),
+            year_type=year_type,
+            gold_gram_price=gold_price,
+            nisab_threshold=nisab,
             is_nisab_reached=is_nisab,
-            cash_in_hand=Decimal(str(round(payload.cash_in_hand, 2))),
-            cash_in_bank=Decimal(str(round(payload.cash_in_bank, 2))),
-            inventory_value=Decimal(str(round(payload.inventory_value, 2))),
-            accounts_receivable=Decimal(str(round(payload.accounts_receivable, 2))),
-            other_zakatable_assets=Decimal(str(round(payload.other_zakatable_assets, 2))),
-            total_assets=Decimal(str(round(total_assets, 2))),
-            accounts_payable=Decimal(str(round(payload.accounts_payable, 2))),
-            accrued_expenses=Decimal(str(round(payload.accrued_expenses, 2))),
-            other_liabilities=Decimal(str(round(payload.other_liabilities, 2))),
-            total_liabilities=Decimal(str(round(total_liabilities, 2))),
-            net_zakat_base=Decimal(str(round(net_base, 2))),
-            zakat_percentage=Decimal(str(round(pct, 3))),
-            zakat_due=Decimal(str(round(due, 2))),
-            zakat_paid=Decimal('0.00'),
-            status='PAID' if due == 0.0 else 'PENDING',
-            notes=payload.notes or ""
+            cash_in_hand=cash_hand,
+            cash_in_bank=cash_bank,
+            inventory_value=inv_val,
+            accounts_receivable=receivables,
+            other_zakatable_assets=other_assets,
+            total_assets=total_assets,
+            accounts_payable=payables,
+            accrued_expenses=accrued,
+            other_liabilities=other_liab,
+            total_liabilities=total_liabilities,
+            net_zakat_base=net_base,
+            zakat_percentage=pct,
+            zakat_due=due,
+            zakat_paid=Decimal("0.00"),
+            status="PAID" if due == Decimal("0.00") else "PENDING",
+            notes=(payload.notes or "").strip(),
         )
 
-        return {
-            "id": calc.id,
-            "title": calc.title,
-            "date_calculated": calc.date_calculated.strftime("%Y-%m-%d"),
-            "year_type": calc.year_type,
-            "gold_gram_price": float(calc.gold_gram_price),
-            "nisab_threshold": float(calc.nisab_threshold),
-            "is_nisab_reached": calc.is_nisab_reached,
-            "cash_in_hand": float(calc.cash_in_hand),
-            "cash_in_bank": float(calc.cash_in_bank),
-            "inventory_value": float(calc.inventory_value),
-            "accounts_receivable": float(calc.accounts_receivable),
-            "other_zakatable_assets": float(calc.other_zakatable_assets),
-            "total_assets": float(calc.total_assets),
-            "accounts_payable": float(calc.accounts_payable),
-            "accrued_expenses": float(calc.accrued_expenses),
-            "other_liabilities": float(calc.other_liabilities),
-            "total_liabilities": float(calc.total_liabilities),
-            "net_zakat_base": float(calc.net_zakat_base),
-            "zakat_percentage": float(calc.zakat_percentage),
-            "zakat_due": float(calc.zakat_due),
-            "zakat_paid": 0.0,
-            "remaining_due": float(calc.zakat_due),
-            "status": calc.status,
-            "notes": calc.notes or "",
-            "created_at": calc.created_at.strftime("%Y-%m-%d %H:%M"),
-            "disbursements": []
-        }
+    return {
+        "id": calc.id,
+        "title": calc.title,
+        "date_calculated": _format_dt(calc.date_calculated, "%Y-%m-%d"),
+        "year_type": calc.year_type,
+        "gold_gram_price": float(calc.gold_gram_price),
+        "nisab_threshold": float(calc.nisab_threshold),
+        "is_nisab_reached": calc.is_nisab_reached,
+        "cash_in_hand": float(calc.cash_in_hand),
+        "cash_in_bank": float(calc.cash_in_bank),
+        "inventory_value": float(calc.inventory_value),
+        "accounts_receivable": float(calc.accounts_receivable),
+        "other_zakatable_assets": float(calc.other_zakatable_assets),
+        "total_assets": float(calc.total_assets),
+        "accounts_payable": float(calc.accounts_payable),
+        "accrued_expenses": float(calc.accrued_expenses),
+        "other_liabilities": float(calc.other_liabilities),
+        "total_liabilities": float(calc.total_liabilities),
+        "net_zakat_base": float(calc.net_zakat_base),
+        "zakat_percentage": float(calc.zakat_percentage),
+        "zakat_due": float(calc.zakat_due),
+        "zakat_paid": 0.0,
+        "remaining_due": float(calc.zakat_due),
+        "status": calc.status,
+        "notes": calc.notes or "",
+        "created_at": _format_dt(calc.created_at, "%Y-%m-%d %H:%M"),
+        "disbursements": [],
+    }
 
 
-@zakat_router.post("/disbursements/")
+@zakat_router.post("/disbursements/", response={200: dict, 400: dict, 401: dict, 403: dict, 404: dict}, auth=JWTAuth())
 def record_zakat_disbursement(request, payload: ZakatDisbursementIn):
-    """
-    تسجيل دفعة إخراج زكاة مع تحديث رصيد الحسبة وتسجيلها بالخزينة.
-    """
+    """تسجيل دفعة إخراج زكاة مع قفل السجل وتوثيق حركة الخزينة بذرية كاملة"""
+    _require_manager(request)
+
+    amount_dec = _q_money(payload.amount)
+    match amount_dec > Decimal("0.00"):
+        case False:
+            return 400, {"message": "مبلغ دفعة الزكاة يجب أن يكون أكبر من صفر."}
+
+    disb_date = _parse_date_or_today(payload.disbursed_at)
+
     with transaction.atomic():
-        calc = get_object_or_404(ZakatCalculation, id=payload.zakat_calc_id)
-        
-        disb_date = timezone.now().date()
-        if payload.disbursed_at:
-            try:
-                disb_date = datetime.strptime(payload.disbursed_at, "%Y-%m-%d").date()
-            except Exception:
-                pass
+        calc = ZakatCalculation.objects.select_for_update().filter(id=payload.zakat_calc_id).first()
+        match calc:
+            case None:
+                return 404, {"message": "حسبة الزكاة المحددة غير موجودة."}
+
+        remaining_dec = _q_money(max(Decimal("0.00"), calc.zakat_due - calc.zakat_paid))
+        match amount_dec <= remaining_dec:
+            case False:
+                return 400, {
+                    "message": f"المبلغ المدخل ({amount_dec}) يتجاوز الزكاة المتبقية المستحقة ({remaining_dec})."
+                }
 
         disbursement = ZakatDisbursement.objects.create(
             zakat_calc=calc,
-            amount=Decimal(str(round(payload.amount, 2))),
-            recipient_category=payload.recipient_category,
-            recipient_name=payload.recipient_name or "",
+            amount=amount_dec,
+            recipient_category=(payload.recipient_category or "الفقراء والمساكين").strip(),
+            recipient_name=(payload.recipient_name or "").strip(),
             disbursed_at=disb_date,
-            payment_method=payload.payment_method,
-            notes=payload.notes or ""
+            payment_method=(payload.payment_method or "نقداً من الخزينة").strip(),
+            notes=(payload.notes or "").strip(),
         )
 
-        # يتم تحديث إجمالي المدفوع وحالة الحسبة تلقائياً عبر ZakatDisbursement.save()
-        calc.refresh_from_db()
+        # ضمان تحديث إجمالي المدفوع وحالة الحسبة
+        total_paid = _q_money(
+            calc.disbursements.aggregate(total=Coalesce(Sum("amount"), Decimal("0.00")))["total"]
+        )
+        calc.zakat_paid = total_paid
+        calc.save()
 
-        # قيد في الخزينة إذا طلب المستخدم
-        if payload.record_in_treasury:
-            try:
+        # قيد الصرف في الخزينة بدون ابتلاع أخطاء قاعدة البيانات
+        match payload.record_in_treasury:
+            case True:
                 TreasuryTransaction.objects.create(
-                    amount=Decimal(str(round(payload.amount, 2))),
-                    transaction_type='out',
-                    reference_type='general_expense',
+                    amount=amount_dec,
+                    transaction_type="out",
+                    reference_type="general_expense",
                     reference_id=disbursement.id,
-                    description=f"إخراج زكاة مال ({payload.recipient_category}) - حسبة {calc.title}"
+                    description=f"إخراج زكاة مال ({disbursement.recipient_category}) - حسبة {calc.title}",
                 )
-            except Exception:
-                pass
 
+        new_remaining = _q_money(max(Decimal("0.00"), calc.zakat_due - calc.zakat_paid))
         return {
             "status": "success",
             "disbursement_id": disbursement.id,
             "total_paid": float(calc.zakat_paid),
-            "remaining": max(0.0, float(calc.zakat_due) - float(calc.zakat_paid)),
-            "calc_status": calc.status
+            "remaining": float(new_remaining),
+            "calc_status": calc.status,
         }
 
 
-@zakat_router.delete("/calculations/{calc_id}/")
+@zakat_router.delete("/calculations/{calc_id}/", response={200: dict, 400: dict, 401: dict, 403: dict, 404: dict}, auth=JWTAuth())
 def delete_zakat_calculation(request, calc_id: int):
-    """
-    حذف حسبة زكاة.
-    """
-    calc = get_object_or_404(ZakatCalculation, id=calc_id)
-    calc.delete()
-    return {"status": "success"}
+    """حذف حسبة زكاة مع حماية السجلات التي تحتوي على دفعات مصروفة"""
+    _require_manager(request)
+
+    with transaction.atomic():
+        calc = ZakatCalculation.objects.select_for_update().filter(id=calc_id).first()
+        match calc:
+            case None:
+                return 404, {"message": "حسبة الزكاة غير موجودة."}
+
+        match calc.disbursements.exists():
+            case True:
+                return 400, {
+                    "message": "لا يمكن حذف حسبة زكاة مرتبطة بدفعات إخراج مسجلة للحفاظ على مطابقة قيود الخزينة."
+                }
+
+        calc.delete()
+        return {"status": "success"}
