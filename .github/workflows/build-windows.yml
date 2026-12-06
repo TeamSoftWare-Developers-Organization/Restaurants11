@@ -1,0 +1,77 @@
+name: Build Windows Installer (Tauri)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: restaurant-frontend/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: restaurant-frontend/src-tauri
+
+      - name: Install frontend dependencies
+        working-directory: restaurant-frontend
+        run: npm ci
+
+      - name: Build Next.js frontend
+        working-directory: restaurant-frontend
+        run: npm run build
+
+      - name: Setup Python virtual environment & install backend dependencies
+        run: |
+          python -m venv restaurantsApi\venv
+          restaurantsApi\venv\Scripts\python.exe -m pip install --upgrade pip
+          restaurantsApi\venv\Scripts\pip.exe install -r restaurantsApi\requirements.txt
+          restaurantsApi\venv\Scripts\pip.exe install pyinstaller waitress numpy pillow pywin32 requests cryptography pydantic-settings
+
+      - name: Build Django backend sidecar (--tauri)
+        run: restaurantsApi\venv\Scripts\python.exe build_backend.py --tauri
+
+      - name: Build Tauri Windows installer (NSIS)
+        working-directory: restaurant-frontend
+        run: npx tauri build
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RestoSystem-Windows-Tauri
+          path: |
+            restaurant-frontend/src-tauri/target/release/bundle/nsis/*.exe
+            restaurant-frontend/src-tauri/target/release/restosystem-pos.exe
+          if-no-files-found: error
