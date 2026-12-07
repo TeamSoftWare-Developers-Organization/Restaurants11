@@ -207,14 +207,56 @@ except Exception:
     pass
 
 
+def _switch_to_sqlite_fallback():
+    """التبديل الفوري إلى قاعدة البيانات المحلية SQLite3 في حال تعذر الاتصال بـ PostgreSQL."""
+    from django.conf import settings
+    from django.db import connections
+
+    sqlite_cfg = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(Path(settings.DATA_DIR) / "db.sqlite3"),
+        "OPTIONS": {"timeout": 20},
+    }
+    settings.DATABASES["default"] = sqlite_cfg
+    connections.databases["default"] = sqlite_cfg
+    connections.close_all()
+    logging.warning(f"[Backend] تعذر الاتصال بـ PostgreSQL، تم التبديل إلى القاعدة المحلية: {sqlite_cfg['NAME']}")
+
+
+def _configure_sqlite_wal():
+    """تفعيل وضع WAL في SQLite لتحسين التزامن ومنع أخطاء القفل مع تعدد الخيوط."""
+    try:
+        from django.db import connection
+        if "sqlite3" in connection.settings_dict.get("ENGINE", ""):
+            with connection.cursor() as cur:
+                cur.execute("PRAGMA journal_mode=WAL;")
+                cur.execute("PRAGMA synchronous=NORMAL;")
+    except Exception as wal_err:
+        logging.warning(f"[Backend] تنبيه تهيئة SQLite WAL: {wal_err}")
+
+
 def run_migrations():
     """تطبيق أي هجرات جديدة تلقائياً لضمان سلامة الجداول"""
     try:
-        import django
+        from django.conf import settings
         from django.core.management import call_command
+        from django.db.utils import OperationalError
+
         logging.info("[Backend] فحص وتطبيق هجرات قاعدة البيانات...")
-        call_command("migrate", interactive=False, no_color=True)
-        logging.info("[Backend] قاعدة البيانات محدثة بنجاح.")
+        try:
+            call_command("migrate", interactive=False, no_color=True)
+        except OperationalError as op_err:
+            if "postgresql" in settings.DATABASES["default"].get("ENGINE", ""):
+                logging.warning(f"[Backend] فشل الاتصال بـ PostgreSQL ({op_err})، جاري التبديل للقاعدة المحلية...")
+                _switch_to_sqlite_fallback()
+                call_command("migrate", interactive=False, no_color=True)
+            else:
+                raise
+
+        _configure_sqlite_wal()
+        logging.info(
+            f"[Backend] قاعدة البيانات جاهزة ({settings.DATABASES['default'].get('ENGINE', 'unknown')})."
+        )
 
         # التأكد من تهيئة الإعدادات والتراخيص والمستخدمين الافتراضيين تلقائياً
         try:

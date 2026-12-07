@@ -37,19 +37,28 @@ if getattr(sys, 'frozen', False):
 else:
     FRONTEND_DIST = (BASE_DIR.parent / "restaurant-frontend" / "out").resolve()
 
-def _resolve_data_dir():
-    # في الوضع التنفيذي --onefile نختبر مجلد الملف التنفيذي الحقيقي وليس مجلد الفك المؤقت (_MEIPASS)
-    base_candidate = Path(sys.executable).parent if getattr(sys, 'frozen', False) else BASE_DIR
+def _is_writable_dir(path: Path) -> bool:
     try:
-        test_file = base_candidate / '.write_test'
-        with open(test_file, 'w') as f:
-            f.write('ok')
-        test_file.unlink()
-        return base_candidate
+        probe = path / '.write_test'
+        probe.write_text('ok', encoding='utf-8')
+        probe.unlink()
+        return True
     except Exception:
-        app_data = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'RestoSystem'
-        app_data.mkdir(parents=True, exist_ok=True)
-        return app_data
+        return False
+
+
+def _resolve_data_dir():
+    # في الوضع التنفيذي المستقل نفضّل LOCALAPPDATA لحفظ البيانات بشكل دائم وقابل للكتابة حتى مع التثبيت في Program Files
+    exe_dir = Path(sys.executable).parent if getattr(sys, 'frozen', False) else BASE_DIR
+    if getattr(sys, 'frozen', False):
+        if (exe_dir / 'db.sqlite3').exists() and _is_writable_dir(exe_dir):
+            return exe_dir
+    elif _is_writable_dir(exe_dir):
+        return exe_dir
+
+    app_data = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'RestoSystem'
+    app_data.mkdir(parents=True, exist_ok=True)
+    return app_data
 
 DATA_DIR = _resolve_data_dir()
 ENV_FILE = (DATA_DIR / '.env') if getattr(sys, 'frozen', False) else (BASE_DIR / '.env')
@@ -104,7 +113,7 @@ MIDDLEWARE = [
 ]
 
 try:
-    import whitenoise
+    import whitenoise.middleware  # noqa: F401
     MIDDLEWARE.append('whitenoise.middleware.WhiteNoiseMiddleware')
 except ImportError:
     pass
@@ -150,6 +159,43 @@ DB_PASSWORD = os.environ.get('DB_PASSWORD', '0918147613a')
 DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
 DB_PORT = os.environ.get('DB_PORT', '5432')
 
+def _sqlite_db_config(data_dir: Path) -> dict:
+    """إعدادات قاعدة البيانات المحلية SQLite3 كبديل فوري عند عدم توفر PostgreSQL."""
+    return {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': str(data_dir / 'db.sqlite3'),
+        'OPTIONS': {
+            'timeout': 20,
+        },
+    }
+
+
+def _can_connect_postgres(host: str, port: str, dbname: str, user: str, password: str) -> bool:
+    """التحقق الفعلي من فتح المنفذ وصلاحية الاتصال بقاعدة بيانات PostgreSQL قبل اعتمادها."""
+    import socket
+    try:
+        port_num = int(port)
+        with socket.create_connection((host, port_num), timeout=0.8):
+            pass
+    except Exception:
+        return False
+
+    try:
+        import psycopg2
+        conn = psycopg2.connect(
+            dbname=dbname,
+            user=user,
+            password=password,
+            host=host,
+            port=port_num,
+            connect_timeout=2,
+        )
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
 if DATABASE_URL:
     import urllib.parse
     url = urllib.parse.urlparse(DATABASE_URL)
@@ -164,25 +210,9 @@ if DATABASE_URL:
         }
     }
 elif os.environ.get('CI') or not USE_POSTGRES:
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': DATA_DIR / 'db.sqlite3',
-        }
-    }
+    DATABASES = {'default': _sqlite_db_config(DATA_DIR)}
 else:
-    # التحقق من إمكانية الاتصال بقاعدة بيانات PostgreSQL قبل التعيين لضمان عدم تعطل النظام محلياً
-    import socket
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(1.5)
-        conn_res = sock.connect_ex((DB_HOST, int(DB_PORT)))
-        sock.close()
-        pg_available = (conn_res == 0)
-    except Exception:
-        pg_available = False
-
-    if pg_available:
+    if _can_connect_postgres(DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD):
         DATABASES = {
             'default': {
                 'ENGINE': 'django.db.backends.postgresql',
@@ -194,12 +224,7 @@ else:
             }
         }
     else:
-        DATABASES = {
-            'default': {
-                'ENGINE': 'django.db.backends.sqlite3',
-                'NAME': DATA_DIR / 'db.sqlite3',
-            }
-        }
+        DATABASES = {'default': _sqlite_db_config(DATA_DIR)}
 
 
 
