@@ -15,6 +15,8 @@ import {
     ExternalLink,
     ShieldCheck,
     Layers,
+    GitBranch,
+    Wifi,
 } from 'lucide-react';
 import {
     settingsService,
@@ -22,6 +24,81 @@ import {
     ApplyMigrationsResult,
 } from '@/services/settingsService';
 import { isDesktopRuntime } from '@/lib/runtime';
+
+const DEFAULT_GITHUB_REPO = 'TeamSoftWare-Developers-Organization/Restaurants11';
+
+function compareSemver(a: string, b: string): number {
+    const parse = (v: string) =>
+        (v.match(/\d+/g) || ['0', '0', '0'])
+            .slice(0, 3)
+            .map((n) => parseInt(n, 10));
+    const pa = parse(a);
+    const pb = parse(b);
+    for (let i = 0; i < 3; i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return 0;
+}
+
+async function enrichFromDirectGitHub(base: SystemUpdateInfo): Promise<SystemUpdateInfo> {
+    const repo = base.github_repo || DEFAULT_GITHUB_REPO;
+    const headers = { Accept: 'application/vnd.github+json' };
+
+    try {
+        const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
+        if (relRes.ok) {
+            const rel = await relRes.json();
+            const tag = String(rel.tag_name || base.current_version).replace(/^v/i, '');
+            let downloadUrl = String(rel.html_url || base.download_url);
+            if (Array.isArray(rel.assets)) {
+                const exeAsset = rel.assets.find(
+                    (a: any) => String(a?.name || '').toLowerCase().endsWith('.exe') && a?.browser_download_url
+                );
+                if (exeAsset) downloadUrl = String(exeAsset.browser_download_url);
+            }
+            const hasNew = compareSemver(tag, base.current_version) > 0;
+            return {
+                ...base,
+                github_connected: true,
+                latest_version: tag,
+                update_available: hasNew,
+                status: hasNew ? 'update_available' : 'up_to_date',
+                release_name: String(rel.name || `RestoSystem v${tag}`),
+                release_notes: String(rel.body || base.release_notes),
+                published_at: rel.published_at || base.published_at,
+                download_url: downloadUrl,
+                error_detail: null,
+                message: hasNew
+                    ? `تم الاتصال بـ GitHub: يتوفر إصدار جديد (v${tag}) جاهز للتحميل والتثبيت.`
+                    : `متصل بخادم GitHub بنجاح. النظام محدّث بالكامل على الإصدار الأخير (v${base.current_version}).`,
+            };
+        }
+
+        if (relRes.status === 404) {
+            const commitRes = await fetch(`https://api.github.com/repos/${repo}/commits/main`, { headers });
+            if (commitRes.ok) {
+                const commitData = await commitRes.json();
+                const sha = String(commitData.sha || '').slice(0, 7);
+                const msg = String(commitData.commit?.message || '').split('\n')[0];
+                return {
+                    ...base,
+                    github_connected: true,
+                    status: 'up_to_date',
+                    latest_commit_sha: sha || base.latest_commit_sha,
+                    latest_commit_message: msg || base.latest_commit_message,
+                    published_at: commitData.commit?.committer?.date || base.published_at,
+                    release_notes: msg ? `آخر تحديث على GitHub (${sha}): ${msg}` : base.release_notes,
+                    error_detail: null,
+                    message: `متصل بخادم GitHub بنجاح. النظام يعمل على الإصدار الحالي (v${base.current_version}).`,
+                };
+            }
+        }
+    } catch {
+        // الإبقاء على نتيجة الخادم إذا كان الجهاز فعلاً بدون إنترنت
+    }
+    return base;
+}
 
 export default function SystemUpdatesCenter() {
     const [updateInfo, setUpdateInfo] = useState<SystemUpdateInfo | null>(null);
@@ -41,7 +118,11 @@ export default function SystemUpdatesCenter() {
         setChecking(true);
         setCheckError(null);
         try {
-            const data = await settingsService.checkSystemUpdates();
+            let data = await settingsService.checkSystemUpdates();
+            // في حال تعذر اتصال الخادم المحلي بـ GitHub، نجرب الاتصال المباشر من واجهة التطبيق (WebView / Browser)
+            if (!data.github_connected) {
+                data = await enrichFromDirectGitHub(data);
+            }
             setUpdateInfo(data);
         } catch (err: any) {
             setCheckError(
@@ -94,7 +175,7 @@ export default function SystemUpdatesCenter() {
     const statusConfig = (() => {
         if (!updateInfo) {
             return {
-                badge: 'جاري الفحص...',
+                badge: 'جاري الاتصال بـ GitHub...',
                 icon: RefreshCw,
                 cardTone: 'border-indigo-200 dark:border-indigo-900/40 bg-indigo-50/40 dark:bg-indigo-950/20',
                 badgeTone: 'bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300',
@@ -112,7 +193,7 @@ export default function SystemUpdatesCenter() {
         }
         if (updateInfo.status === 'offline') {
             return {
-                badge: 'الوضع المحلي (بدون إنترنت)',
+                badge: 'الوضع المحلي (غير متصل بـ GitHub)',
                 icon: WifiOff,
                 cardTone: 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/40',
                 badgeTone: 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300',
@@ -120,7 +201,7 @@ export default function SystemUpdatesCenter() {
             };
         }
         return {
-            badge: 'النظام محدّث لأحدث إصدار',
+            badge: 'متصل بـ GitHub • النظام محدّث',
             icon: CheckCircle2,
             cardTone: 'border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/20',
             badgeTone: 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300',
@@ -132,6 +213,7 @@ export default function SystemUpdatesCenter() {
     const runtimeLabel = isDesktop || updateInfo?.environment === 'desktop'
         ? 'تطبيق سطح المكتب (Windows)'
         : 'النسخة السحابية / الويب';
+    const repoName = updateInfo?.github_repo || DEFAULT_GITHUB_REPO;
 
     return (
         <div className="space-y-6 animate-in fade-in duration-300">
@@ -153,11 +235,11 @@ export default function SystemUpdatesCenter() {
                             </div>
                             <p className="text-sm font-bold text-gray-600 dark:text-gray-300">
                                 {checking
-                                    ? 'جاري الاتصال بخادم التحديثات للتحقق من توفر إصدارات جديدة للمطاعم والمقاهي...'
+                                    ? 'جاري الاتصال بخادم GitHub للتحقق من توفر إصدارات وتحديثات جديدة...'
                                     : (updateInfo?.message || 'إدارة إصدارات النظام وتحديثات الأداء وقاعدة البيانات.')}
                             </p>
                             {updateInfo?.release_notes && !checking && (
-                                <p className="text-xs text-gray-500 dark:text-gray-400 font-medium pt-1">
+                                <p className="text-xs text-gray-500 dark:text-gray-400 font-medium pt-1 whitespace-pre-line">
                                     {updateInfo.release_notes}
                                 </p>
                             )}
@@ -194,13 +276,60 @@ export default function SystemUpdatesCenter() {
                                 ) : (
                                     <>
                                         <ExternalLink className="w-4 h-4" />
-                                        <span>صفحة الإصدارات</span>
+                                        <span>إصدارات GitHub</span>
                                     </>
                                 )}
                             </a>
                         )}
                     </div>
                 </div>
+
+                {/* GitHub Live Connection Strip */}
+                <div className="p-4 rounded-2xl bg-white/85 dark:bg-gray-900/60 border border-gray-200/80 dark:border-gray-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 flex-wrap">
+                        <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black ${
+                            updateInfo?.github_connected
+                                ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}>
+                            {updateInfo?.github_connected ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+                            {updateInfo?.github_connected ? 'مرتبط بخادم GitHub' : 'غير متصل بخادم GitHub'}
+                        </span>
+                        <a
+                            href={`https://github.com/${repoName}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                            dir="ltr"
+                        >
+                            <GitBranch className="w-3.5 h-3.5" />
+                            <span>{repoName}</span>
+                        </a>
+                        {updateInfo?.latest_commit_sha && (
+                            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300" dir="ltr">
+                                #{updateInfo.latest_commit_sha}
+                            </span>
+                        )}
+                    </div>
+
+                    {updateInfo?.latest_build_url && (
+                        <a
+                            href={updateInfo.latest_build_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-black text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors shrink-0"
+                        >
+                            <span>بناءات Windows (GitHub Actions)</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                    )}
+                </div>
+
+                {updateInfo?.error_detail && !updateInfo.github_connected && (
+                    <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-xl text-[11px] font-mono text-amber-800 dark:text-amber-300" dir="ltr">
+                        GitHub Check Detail: {updateInfo.error_detail}
+                    </div>
+                )}
 
                 {checkError && (
                     <div className="p-4 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 rounded-2xl flex items-center gap-3 text-rose-700 dark:text-rose-300 text-xs font-bold">
@@ -210,7 +339,7 @@ export default function SystemUpdatesCenter() {
                 )}
 
                 {/* System Metadata Grid */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 pt-2">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
                     <div className="p-4 rounded-2xl bg-white/80 dark:bg-gray-800/80 border border-gray-100 dark:border-gray-700/60">
                         <div className="flex items-center gap-2 text-xs font-bold text-gray-500 dark:text-gray-400">
                             <Layers className="w-4 h-4 text-indigo-500" />

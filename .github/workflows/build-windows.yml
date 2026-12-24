@@ -60,6 +60,12 @@ jobs:
           restaurantsApi\venv\Scripts\pip.exe install -r restaurantsApi\requirements.txt
           restaurantsApi\venv\Scripts\pip.exe install pyinstaller waitress numpy pillow pywin32 requests cryptography pydantic-settings
 
+      - name: Stamp build version metadata
+        run: |
+          $ver = "1.0.${{ github.run_number }}"
+          $meta = @{ version = $ver; commit = "${{ github.sha }}" } | ConvertTo-Json
+          Set-Content -Path "restaurantsApi\build_version.json" -Value $meta -Encoding UTF8
+
       - name: Build Django backend sidecar (--tauri)
         run: restaurantsApi\venv\Scripts\python.exe build_backend.py --tauri
 
@@ -75,3 +81,17 @@ jobs:
             restaurant-frontend/src-tauri/target/release/bundle/nsis/*.exe
             restaurant-frontend/src-tauri/target/release/restosystem-pos.exe
           if-no-files-found: error
+
+      - name: Publish Windows Installer to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: RestoSystem v1.0.${{ github.run_number }} (Windows)
+          body: |
+            إصدار رسمي تلقائي لنظام **RestoSystem** للمطاعم والمقاهي (Windows Tauri).
+            - رقم البناء: `v1.0.${{ github.run_number }}`
+            - الالتزام: `${{ github.sha }}`
+            - يشمل المثبّت الرسمي `NSIS Setup (.exe)` مع خادم Django المدمج والعمل المحلي التلقائي (SQLite / PostgreSQL).
+          make_latest: true
+          files: |
+            restaurant-frontend/src-tauri/target/release/bundle/nsis/*.exe

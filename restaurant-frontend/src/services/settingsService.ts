@@ -55,6 +55,12 @@ export interface SystemUpdateInfo {
     latest_version: string;
     update_available: boolean;
     status: 'up_to_date' | 'update_available' | 'offline';
+    github_connected: boolean;
+    github_repo: string;
+    latest_commit_sha?: string | null;
+    latest_commit_message?: string | null;
+    latest_build_url?: string | null;
+    error_detail?: string | null;
     channel: string;
     environment: 'desktop' | 'web';
     database_engine: string;

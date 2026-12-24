@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -779,6 +780,12 @@ class UpdateCheckOut(Schema):
     latest_version: str
     update_available: bool
     status: str  # "up_to_date" | "update_available" | "offline"
+    github_connected: bool
+    github_repo: str
+    latest_commit_sha: Optional[str] = None
+    latest_commit_message: Optional[str] = None
+    latest_build_url: Optional[str] = None
+    error_detail: Optional[str] = None
     channel: str
     environment: str  # "desktop" | "web"
     database_engine: str
@@ -821,8 +828,13 @@ def _get_current_app_version() -> str:
     if env_ver:
         return env_ver.lstrip("vV")
 
+    meipass = Path(getattr(sys, "_MEIPASS", settings.BASE_DIR))
+    exe_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(settings.BASE_DIR)
     root_dir = Path(settings.BASE_DIR).parent
     for cfg_path in [
+        Path(settings.BASE_DIR) / "build_version.json",
+        meipass / "restaurantsApi" / "build_version.json",
+        exe_dir / "build_version.json",
         root_dir / "restaurant-frontend" / "src-tauri" / "tauri.conf.json",
         root_dir / "package.json",
     ]:
@@ -847,21 +859,56 @@ def _parse_semver(version_str: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def _fetch_github_json(url: str, timeout: float = 4.5) -> tuple[int, Optional[dict]]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "RestoSystem-UpdateCenter/1.0",
-        },
-    )
+def _build_ssl_context() -> ssl.SSLContext:
+    """بناء سياق SSL يدعم شهادات certifi المجمّعة داخل PyInstaller وشهادات النظام."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as http_err:
-        return http_err.code, None
+        import certifi
+        ca_bundle = certifi.where()
+        if ca_bundle and os.path.exists(ca_bundle):
+            return ssl.create_default_context(cafile=ca_bundle)
     except Exception:
-        return 0, None
+        pass
+    return ssl.create_default_context()
+
+
+def _fetch_github_json(url: str, timeout: float = 8.0) -> tuple[int, Optional[dict], Optional[str]]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "RestoSystem-UpdateCenter/1.0",
+    }
+    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("RESTOSYSTEM_GITHUB_TOKEN") or "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    # 1. محاولة عبر مكتبة requests (مع شهادات certifi / النظام)
+    try:
+        import requests as _requests
+        verify_ca: object = True
+        try:
+            import certifi
+            ca_path = certifi.where()
+            if ca_path and os.path.exists(ca_path):
+                verify_ca = ca_path
+        except Exception:
+            verify_ca = True
+
+        resp = _requests.get(url, headers=headers, timeout=timeout, verify=verify_ca)
+        if resp.status_code == 200:
+            return 200, resp.json(), None
+        return resp.status_code, None, f"HTTP {resp.status_code}"
+    except Exception as req_err:
+        last_err = str(req_err)
+
+    # 2. بديل عبر urllib وسياق SSL الموحد
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        ctx = _build_ssl_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8")), None
+    except urllib.error.HTTPError as http_err:
+        return http_err.code, None, f"HTTP {http_err.code}"
+    except Exception as url_err:
+        return 0, None, str(url_err) or last_err
 
 
 @core_router.get("/updates/check/", response=UpdateCheckOut, auth=JWTAuth())
@@ -880,17 +927,23 @@ def check_system_updates(request):
     latest_version = current_version
     update_available = False
     status_code_str = "up_to_date"
+    github_connected = False
+    latest_commit_sha: Optional[str] = None
+    latest_commit_message: Optional[str] = None
+    latest_build_url: Optional[str] = None
+    error_detail: Optional[str] = None
     release_name = f"RestoSystem v{current_version}"
     release_notes = "أنت تستخدم أحدث إصدار مستقر من نظام RestoSystem لإدارة المطاعم والمقاهي."
     published_at: Optional[str] = None
     download_url = releases_page
     message = "النظام محدّث ويعمل على أحدث إصدار متاح."
 
-    http_status, release_data = _fetch_github_json(
+    http_status, release_data, rel_err = _fetch_github_json(
         f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     )
 
     if http_status == 200 and isinstance(release_data, dict):
+        github_connected = True
         tag = str(release_data.get("tag_name") or current_version).strip()
         latest_version = tag.lstrip("vV") or current_version
         release_name = str(release_data.get("name") or f"RestoSystem v{latest_version}")
@@ -907,36 +960,59 @@ def check_system_updates(request):
         if _parse_semver(latest_version) > _parse_semver(current_version):
             update_available = True
             status_code_str = "update_available"
-            message = f"يتوفر إصدار جديد (v{latest_version}) جاهز للتحميل والتثبيت."
+            message = f"تم الاتصال بـ GitHub: يتوفر إصدار جديد (v{latest_version}) جاهز للتحميل والتثبيت."
         else:
             status_code_str = "up_to_date"
-            message = f"النظام محدّث بالكامل على الإصدار الأخير (v{current_version})."
+            message = f"تم الاتصال بـ GitHub بنجاح. النظام محدّث بالكامل على الإصدار الأخير (v{current_version})."
     elif http_status == 404:
-        # لا توجد إصدارات رسمية منشورة (Releases) بعد — نتحقق من آخر تحديث في الفرع الرئيسي
-        commit_status, commit_data = _fetch_github_json(
+        # لا توجد إصدارات رسمية منشورة (Releases) بعد — نتحقق من آخر تحديث في الفرع الرئيسي وآخر بناء ناجح
+        commit_status, commit_data, commit_err = _fetch_github_json(
             f"https://api.github.com/repos/{GITHUB_REPO}/commits/main"
         )
         if commit_status == 200 and isinstance(commit_data, dict):
+            github_connected = True
+            latest_commit_sha = str(commit_data.get("sha") or "")[:7] or None
             commit_info = commit_data.get("commit") or {}
             commit_date = (commit_info.get("committer") or {}).get("date")
             commit_msg = str(commit_info.get("message") or "").splitlines()[0]
+            latest_commit_message = commit_msg or None
             published_at = commit_date
             if commit_msg:
-                release_notes = f"آخر تحديث متاح في المستودع: {commit_msg}"
+                release_notes = f"آخر تحديث على GitHub ({latest_commit_sha}): {commit_msg}"
             status_code_str = "up_to_date"
-            message = f"تم الاتصال بخادم التحديثات بنجاح. النظام يعمل على الإصدار الحالي (v{current_version})."
+            message = f"متصل بخادم GitHub بنجاح. النظام يعمل على الإصدار الحالي (v{current_version})."
         else:
             status_code_str = "offline"
-            message = "تعذر الوصول إلى خادم التحديثات حالياً. يعمل النظام بشكل طبيعي في الوضع المحلي."
+            error_detail = commit_err or rel_err
+            message = "تعذر الوصول إلى خادم GitHub حالياً. يعمل النظام بشكل طبيعي في الوضع المحلي."
     else:
         status_code_str = "offline"
-        message = "تعذر الاتصال بخادم التحديثات (لا يوجد اتصال بالإنترنت). يعمل النظام بكفاءة في الوضع المحلي."
+        error_detail = rel_err
+        message = "تعذر الاتصال بخادم GitHub (تحقق من الاتصال بالإنترنت). يعمل النظام بكفاءة في الوضع المحلي."
+
+    # جلب رابط آخر بناء Windows ناجح من GitHub Actions عند توفر الاتصال
+    if github_connected:
+        runs_status, runs_data, _ = _fetch_github_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/actions/runs?status=success&per_page=3",
+            timeout=5.0,
+        )
+        if runs_status == 200 and isinstance(runs_data, dict):
+            for run in runs_data.get("workflow_runs") or []:
+                if "windows" in str(run.get("name") or "").lower() or run.get("html_url"):
+                    latest_build_url = str(run.get("html_url") or actions_page)
+                    break
 
     return {
         "current_version": current_version,
         "latest_version": latest_version,
         "update_available": update_available,
         "status": status_code_str,
+        "github_connected": github_connected,
+        "github_repo": GITHUB_REPO,
+        "latest_commit_sha": latest_commit_sha,
+        "latest_commit_message": latest_commit_message,
+        "latest_build_url": latest_build_url or actions_page,
+        "error_detail": error_detail,
         "channel": "stable",
         "environment": environment,
         "database_engine": db_engine,

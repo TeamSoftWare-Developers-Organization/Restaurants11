@@ -86,7 +86,7 @@ def prepare_staging_backend():
                 )
             )
 
-    for fname in ["manage.py", ".env", "server.py", "init_db.py"]:
+    for fname in ["manage.py", ".env", "server.py", "init_db.py", "build_version.json"]:
         src_file = BACKEND_DIR / fname
         if src_file.exists():
             shutil.copy2(src_file, staging_dir / fname)
@@ -144,6 +144,11 @@ def build(for_tauri: bool = False):
         f"--paths={BACKEND_DIR}",
         f"--paths={staging_dir}",
         "--hidden-import=waitress",
+        "--hidden-import=certifi",
+        "--collect-data=certifi",
+        "--hidden-import=requests",
+        "--hidden-import=urllib3",
+        "--hidden-import=ssl",
         "--hidden-import=whitenoise",
         "--hidden-import=whitenoise.middleware",
         "--collect-submodules=whitenoise",
