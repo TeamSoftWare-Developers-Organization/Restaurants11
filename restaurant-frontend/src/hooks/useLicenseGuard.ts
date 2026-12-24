@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, ChangeEvent, FormEvent } from 'react';
 import api from '@/services/api';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { licenseService } from '@/services/licenseService';
 import { ILicenseStatus } from '@/types';
 
@@ -123,7 +124,7 @@ export function useLicenseGuard() {
   // نسخ معرف الجهاز
   const handleCopyMachineId = useCallback(() => {
     if (!license?.machine_id) return;
-    navigator.clipboard.writeText(license.machine_id);
+    void copyTextToClipboard(license.machine_id);
     setIsCopied(true);
     setTimeout(() => setIsCopied(false), 2500);
   }, [license?.machine_id]);

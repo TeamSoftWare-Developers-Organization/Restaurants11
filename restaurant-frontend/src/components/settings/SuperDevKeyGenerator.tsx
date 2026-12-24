@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import {
     ShieldCheck,
     Key,
@@ -151,7 +152,7 @@ export default function SuperDevKeyGenerator({ currentMachineId, developerName }
 
     const handleCopyKey = () => {
         if (!generatedResult?.product_key) return;
-        navigator.clipboard.writeText(generatedResult.product_key);
+        void copyTextToClipboard(generatedResult.product_key);
         setCopied(true);
         setTimeout(() => setCopied(false), 3000);
     };

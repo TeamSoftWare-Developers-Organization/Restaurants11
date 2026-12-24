@@ -10,23 +10,28 @@ export const getApiBaseUrl = (): string => {
     if (typeof window !== 'undefined') {
         const origin = window.location.origin;
         const protocol = window.location.protocol;
+        const hostname = window.location.hostname;
+        const port = window.location.port;
         const href = window.location.href;
 
-        // بيئة سطح المكتب (Tauri / Electron) أو الخادم المحلي: توجيه مباشر نحو السيرفر المحلي دائماً
-        // ملاحظة: في محرك Chromium تكون قيمة origin لبروتوكول file:// هي النص 'null'، وفي Tauri تكون tauri.localhost
+        // بيئة سطح المكتب (Tauri / Electron) أو ملف محلي: توجيه مباشر نحو السيرفر المحلي دائماً
         const isTauri =
             protocol === 'tauri:' ||
             origin.includes('tauri.localhost') ||
             '__TAURI_INTERNALS__' in window;
 
-        if (
-            isTauri ||
-            protocol === 'file:' ||
-            origin === 'null' ||
-            href.startsWith('file:') ||
-            (origin && (origin.includes('127.0.0.1') || origin.includes('localhost')))
-        ) {
-            if (origin && origin.includes(':8000')) {
+        if (isTauri || protocol === 'file:' || origin === 'null' || href.startsWith('file:')) {
+            return 'http://127.0.0.1:8000/api';
+        }
+
+        // إذا كان التطبيق يعمل على منفذ التطوير (مثل 3005 أو 3000) عبر localhost أو IP الشبكة المحلية، وجّه الـ API إلى المنفذ 8000 على نفس المضيف
+        if (['3000', '3001', '3002', '3005'].includes(port) && hostname) {
+            const targetHost = hostname === 'localhost' ? '127.0.0.1' : hostname;
+            return `${protocol}//${targetHost}:8000/api`;
+        }
+
+        if (origin && (origin.includes(':8000') || origin.includes('127.0.0.1') || origin.includes('localhost'))) {
+            if (origin.includes(':8000')) {
                 return `${origin}/api`;
             }
             return 'http://127.0.0.1:8000/api';

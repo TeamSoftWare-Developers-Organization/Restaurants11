@@ -35,7 +35,8 @@ import {
     Network,
     Cable,
     Clock,
-    Keyboard
+    Keyboard,
+    DownloadCloud
 } from 'lucide-react';
 import Sidebar from '@/components/Sidebar';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -45,10 +46,12 @@ import { useAuthStore } from '@/store/authStore';
 import { licenseService } from '@/services/licenseService';
 import { RestaurantSettings } from '@/services/settingsService';
 import { attendanceService } from '@/services/attendanceService';
+import { isDesktopRuntime } from '@/lib/runtime';
 import InvoiceLivePreview from '@/components/invoices/InvoiceLivePreview';
 import SuperDevKeyGenerator from '@/components/settings/SuperDevKeyGenerator';
 import SuperDevPostgresGuide from '@/components/settings/SuperDevPostgresGuide';
 import SystemShortcutsGuide from '@/components/settings/SystemShortcutsGuide';
+import SystemUpdatesCenter from '@/components/settings/SystemUpdatesCenter';
 
 
 
@@ -68,7 +71,8 @@ export default function SettingsPage() {
     const [uploadingLogo, setUploadingLogo] = useState(false);
     const [localError, setLocalError] = useState<string | null>(null);
     const [success, setSuccess] = useState(false);
-    const [activeTab, setActiveTab] = useState<'general' | 'financial' | 'invoices' | 'operational' | 'shortcuts' | 'superdev'>('general');
+    const [activeTab, setActiveTab] = useState<'general' | 'financial' | 'invoices' | 'operational' | 'shortcuts' | 'updates' | 'superdev'>('general');
+    const [isDesktop, setIsDesktop] = useState(false);
     const [superDevSubTab, setSuperDevSubTab] = useState<'keys' | 'database' | 'biometrics'>('database');
     const [isTestingBiometric, setIsTestingBiometric] = useState(false);
     const [biometricTestResult, setBiometricTestResult] = useState<{
@@ -122,8 +126,13 @@ export default function SettingsPage() {
     const [localSettings, setLocalSettings] = useState<RestaurantSettings | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    // فحص صلاحية وصلاحية الجهاز للمطورين الفائقين (ظافر وأيوب حصرياً)
+    // فحص صلاحية وصلاحية الجهاز للمطورين الفائقين (ظافر وأيوب حصرياً — ملغاة في نسخة سطح المكتب)
     const verifySuperDev = () => {
+        if (isDesktopRuntime()) {
+            setIsSuperDev(false);
+            return;
+        }
+
         const uname = (user?.username || '').trim().toLowerCase();
         const allowedUnames = [
             'zafer', 'ayoub', 'zafer12', 
@@ -151,18 +160,8 @@ export default function SettingsPage() {
     };
 
     useEffect(() => {
-        // فحص وجود Electron لجلب معرّف عتاد الجهاز الفعلي تلقائياً
-        if (typeof window !== 'undefined' && (window as any).electronAPI?.getMachineId) {
-            (window as any).electronAPI.getMachineId().then((mId: string) => {
-                if (mId) {
-                    localStorage.setItem('resto_client_machine_id', mId);
-                    setCurrentMachineId(mId);
-                    verifySuperDev();
-                }
-            }).catch(() => {});
-        }
-
-        verifySuperDev();
+        const desktopMode = isDesktopRuntime();
+        setIsDesktop(desktopMode);
 
         // جلب معرف هذا الجهاز الحالي للمساعدة التلقائية
         licenseService.getLicenseStatus()
@@ -171,7 +170,15 @@ export default function SettingsPage() {
             })
             .catch(() => {});
 
-        // اختصار لوحة المفاتيح السري للمطورين (Ctrl + Alt + Shift + D)
+        if (desktopMode) {
+            setIsSuperDev(false);
+            setShowPairingModal(false);
+            return;
+        }
+
+        verifySuperDev();
+
+        // اختصار لوحة المفاتيح السري للمطورين (Ctrl + Alt + Shift + D) — غير مفعل في نسخة سطح المكتب
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.ctrlKey && e.altKey && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
                 e.preventDefault();
@@ -184,6 +191,7 @@ export default function SettingsPage() {
     }, [user]);
 
     const handleSecretTitleClick = () => {
+        if (isDesktopRuntime()) return;
         const newCount = secretClickCount + 1;
         setSecretClickCount(newCount);
         if (newCount >= 5) {
@@ -348,7 +356,7 @@ export default function SettingsPage() {
                             </p>
                         </div>
 
-                        {activeTab !== 'superdev' && (
+                        {activeTab !== 'superdev' && activeTab !== 'updates' && (
                             <button
                                 onClick={handleSave}
                                 disabled={saving}
@@ -375,7 +383,7 @@ export default function SettingsPage() {
                     )}
 
                     {/* Tabs Navigation */}
-                    <div className={`grid grid-cols-2 sm:grid-cols-3 ${isSuperDev ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} p-1.5 bg-gray-100 dark:bg-gray-800/50 rounded-2xl mb-6 sm:mb-8 gap-1.5`}>
+                    <div className={`grid grid-cols-2 sm:grid-cols-3 ${!isDesktop && isSuperDev ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} p-1.5 bg-gray-100 dark:bg-gray-800/50 rounded-2xl mb-6 sm:mb-8 gap-1.5`}>
                         <button
                             type="button"
                             onClick={() => setActiveTab('general')}
@@ -436,7 +444,19 @@ export default function SettingsPage() {
                             <Keyboard className="w-4 h-4 shrink-0 text-indigo-500" />
                             اختصارات لوحة المفاتيح
                         </button>
-                        {isSuperDev && (
+                        <button
+                            type="button"
+                            onClick={() => setActiveTab('updates')}
+                            className={`flex items-center justify-center gap-2 py-2.5 sm:py-3 px-3 rounded-xl font-bold text-xs sm:text-sm transition-all cursor-pointer ${
+                                activeTab === 'updates'
+                                    ? 'bg-white dark:bg-gray-700 text-emerald-600 shadow-sm'
+                                    : 'text-gray-500 hover:bg-white/50 dark:hover:bg-gray-700/30'
+                            }`}
+                        >
+                            <DownloadCloud className="w-4 h-4 shrink-0 text-emerald-500" />
+                            مركز التحديثات
+                        </button>
+                        {!isDesktop && isSuperDev && (
                             <button
                                 type="button"
                                 onClick={() => setActiveTab('superdev')}
@@ -1184,10 +1204,17 @@ export default function SettingsPage() {
                                 <SystemShortcutsGuide />
                             </div>
                         )}
+
+                        {/* Updates Center Tab */}
+                        {activeTab === 'updates' && (
+                            <div className="space-y-6 animate-in fade-in duration-500">
+                                <SystemUpdatesCenter />
+                            </div>
+                        )}
                     </div>
 
                     {/* SuperDev Tab */}
-                    {isSuperDev && activeTab === 'superdev' && (
+                    {!isDesktop && isSuperDev && activeTab === 'superdev' && (
                         <div className="space-y-6 animate-in fade-in duration-500">
                             {/* SuperDev Subtabs */}
                             <div className="flex items-center justify-center sm:justify-start gap-2 p-1.5 bg-gray-200/80 dark:bg-gray-800/80 rounded-2xl w-full sm:w-fit">
@@ -1389,7 +1416,7 @@ export default function SettingsPage() {
                 </div>
 
                 {/* نافذة اعتماد جهاز المطور السري (SuperDev Device Authorization Modal) */}
-                {showPairingModal && (
+                {!isDesktop && showPairingModal && (
                     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
                         <div className="bg-slate-900 border-2 border-amber-500/70 rounded-3xl p-6 sm:p-8 max-w-md w-full text-white shadow-2xl relative animate-in fade-in zoom-in-95">
                             <div className="flex items-center gap-3 mb-4">

@@ -43,6 +43,38 @@ export interface RestaurantSettings {
     default_absence_deduction_amount?: number;
 }
 
+export interface ChangelogEntry {
+    version: string;
+    date: string;
+    title: string;
+    highlights: string[];
+}
+
+export interface SystemUpdateInfo {
+    current_version: string;
+    latest_version: string;
+    update_available: boolean;
+    status: 'up_to_date' | 'update_available' | 'offline';
+    channel: string;
+    environment: 'desktop' | 'web';
+    database_engine: string;
+    release_name: string;
+    release_notes: string;
+    published_at?: string | null;
+    download_url: string;
+    actions_url: string;
+    checked_at: string;
+    message: string;
+    changelog: ChangelogEntry[];
+}
+
+export interface ApplyMigrationsResult {
+    success: boolean;
+    message: string;
+    details?: string | null;
+    database_engine: string;
+}
+
 export const settingsService = {
     getSettings: async (): Promise<RestaurantSettings> => {
         const response = await api.get('/settings/');
@@ -64,6 +96,14 @@ export const settingsService = {
     },
     removeLogo: async (): Promise<RestaurantSettings> => {
         const response = await api.delete('/settings/logo/');
+        return response.data;
+    },
+    checkSystemUpdates: async (): Promise<SystemUpdateInfo> => {
+        const response = await api.get('/settings/updates/check/', { timeout: 10000 });
+        return response.data;
+    },
+    applyDatabaseMigrations: async (): Promise<ApplyMigrationsResult> => {
+        const response = await api.post('/settings/updates/apply-migrations/', {}, { timeout: 30000 });
         return response.data;
     },
 };

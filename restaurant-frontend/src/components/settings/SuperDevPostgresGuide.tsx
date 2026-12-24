@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import {
     Database,
     Server,
@@ -71,7 +72,7 @@ export default function SuperDevPostgresGuide({ developerName }: SuperDevPostgre
     }, []);
 
     const copyToClipboard = (text: string, key: string) => {
-        navigator.clipboard.writeText(text);
+        void copyTextToClipboard(text);
         setCopiedKey(key);
         setTimeout(() => setCopiedKey(null), 3000);
     };

@@ -2,6 +2,8 @@
 
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { isDesktopRuntime } from '@/lib/runtime';
 import {
     Monitor,
     Download,
@@ -51,6 +53,12 @@ export default function DesktopShowcasePage() {
     const [devName, setDevName] = useState<string>('');
 
     useEffect(() => {
+        if (isDesktopRuntime()) {
+            setIsSuperDev(false);
+            setIsVerifying(false);
+            return;
+        }
+
         const uname = (user?.username || '').trim().toLowerCase();
         const fname = (user?.first_name || '').trim().toLowerCase();
         const allowedUnames = [
@@ -96,7 +104,7 @@ export default function DesktopShowcasePage() {
     }, [user]);
 
     const copyToClipboard = (text: string, key: string) => {
-        navigator.clipboard.writeText(text);
+        void copyTextToClipboard(text);
         setCopiedSnippet(key);
         setTimeout(() => setCopiedSnippet(null), 2500);
     };

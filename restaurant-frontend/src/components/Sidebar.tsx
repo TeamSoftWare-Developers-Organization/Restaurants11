@@ -80,6 +80,8 @@ import { useSettingsStore } from '@/store/settingsStore';
 
 import { getApiBaseUrl } from '@/lib/api';
 
+import { isDesktopRuntime } from '@/lib/runtime';
+
 import { RestoLogo } from './RestoLogo';
 
 
@@ -260,7 +262,9 @@ export default function Sidebar({ className }: SidebarProps) {
 
     const fname = (user?.first_name || '').trim().toLowerCase();
 
-    const isSuperDev = (
+    const isDesktop = mounted && isDesktopRuntime();
+
+    const isSuperDev = !isDesktop && (
 
         ['zafer', 'ayoub', 'zafer12', 'zafer@restoerp.dev', 'ayoub@restoerp.dev', 'zafer@admin.com', 'zaefrali90@gmail.com'].includes(uname) ||
 

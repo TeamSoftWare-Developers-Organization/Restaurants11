@@ -268,11 +268,17 @@ def run_migrations():
             RestaurantSettings.load()
             LicenseService.get_or_initialize_license()
 
-            default_users = [
-                ('admin', 'admin@restaurant.local', 'Password@123', 'manager'),
-                ('zafer', 'zafer@restoerp.dev', 'Password@123', 'manager'),
-                ('ayoub', 'ayoub@restoerp.dev', 'Password@123', 'manager'),
-            ]
+            # في نسخة سطح المكتب المستقلة للعملاء (frozen) ننشئ حساب المدير فقط بدون حسابات SuperDev
+            if getattr(sys, "frozen", False):
+                default_users = [
+                    ('admin', 'admin@restaurant.local', 'Password@123', 'manager'),
+                ]
+            else:
+                default_users = [
+                    ('admin', 'admin@restaurant.local', 'Password@123', 'manager'),
+                    ('zafer', 'zafer@restoerp.dev', 'Password@123', 'manager'),
+                    ('ayoub', 'ayoub@restoerp.dev', 'Password@123', 'manager'),
+                ]
             for uname, email, pwd, role in default_users:
                 u = User.objects.filter(username__iexact=uname).first()
                 if not u:

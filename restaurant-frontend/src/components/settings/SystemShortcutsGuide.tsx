@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { isDesktopRuntime } from '@/lib/runtime';
 import { 
     Keyboard, 
     Search, 
@@ -25,6 +26,11 @@ interface ShortcutItem {
 export default function SystemShortcutsGuide() {
     const [searchQuery, setSearchQuery] = useState('');
     const [selectedCategory, setSelectedCategory] = useState<'all' | 'pos' | 'navigation' | 'system' | 'superdev'>('all');
+    const [isDesktop, setIsDesktop] = useState(false);
+
+    useEffect(() => {
+        setIsDesktop(isDesktopRuntime());
+    }, []);
 
     const shortcuts: ShortcutItem[] = [
         // نقطة البيع POS
@@ -118,7 +124,11 @@ export default function SystemShortcutsGuide() {
         }
     ];
 
-    const filteredShortcuts = shortcuts.filter(s => {
+    const visibleShortcuts = isDesktop
+        ? shortcuts.filter(s => s.actionCategory !== 'superdev')
+        : shortcuts;
+
+    const filteredShortcuts = visibleShortcuts.filter(s => {
         const matchesCategory = selectedCategory === 'all' || s.actionCategory === selectedCategory;
         const matchesSearch = !searchQuery.trim() || 
             s.description.toLowerCase().includes(searchQuery.toLowerCase().trim()) ||
@@ -174,7 +184,7 @@ export default function SystemShortcutsGuide() {
                             : 'bg-gray-100 dark:bg-gray-700/50 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700'
                     }`}
                 >
-                    الكل ({shortcuts.length})
+                    الكل ({visibleShortcuts.length})
                 </button>
                 <button
                     type="button"
@@ -212,18 +222,20 @@ export default function SystemShortcutsGuide() {
                     <Monitor className="w-3.5 h-3.5" />
                     شاشة النظام وسطح المكتب
                 </button>
-                <button
-                    type="button"
-                    onClick={() => setSelectedCategory('superdev')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
-                        selectedCategory === 'superdev'
-                            ? 'bg-purple-600 text-white shadow-sm'
-                            : 'bg-purple-50 dark:bg-purple-950/30 text-purple-700 dark:text-purple-300 border border-purple-200/50 dark:border-purple-900/40'
-                    }`}
-                >
-                    <Lock className="w-3.5 h-3.5" />
-                    المطورون (SuperDev)
-                </button>
+                {!isDesktop && (
+                    <button
+                        type="button"
+                        onClick={() => setSelectedCategory('superdev')}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                            selectedCategory === 'superdev'
+                                ? 'bg-purple-600 text-white shadow-sm'
+                                : 'bg-purple-50 dark:bg-purple-950/30 text-purple-700 dark:text-purple-300 border border-purple-200/50 dark:border-purple-900/40'
+                        }`}
+                    >
+                        <Lock className="w-3.5 h-3.5" />
+                        المطورون (SuperDev)
+                    </button>
+                )}
             </div>
 
             {/* Shortcuts Grid Cards */}

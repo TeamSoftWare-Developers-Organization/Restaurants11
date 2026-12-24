@@ -1,12 +1,17 @@
 from datetime import datetime, timedelta
 import hmac
 import io
+import json
 import os
+from pathlib import Path
 import re
 import socket
+import sys
 import tempfile
 import threading
-from typing import Optional
+from typing import List, Optional
+import urllib.error
+import urllib.request
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -33,6 +38,9 @@ MAX_LOGO_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB
 DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
 RESERVED_PG_DATABASES = {"postgres", "template0", "template1"}
 _PG_SETUP_LOCK = threading.Lock()
+_MIGRATE_LOCK = threading.Lock()
+APP_FALLBACK_VERSION = "1.0.0"
+GITHUB_REPO = "TeamSoftWare-Developers-Organization/Restaurants11"
 
 ALLOWED_SUPERDEV_USERNAMES = {
     "zafer",
@@ -87,6 +95,9 @@ def is_superdev_user(user) -> bool:
 
 def _require_superdev_device(request) -> None:
     """حارس موحد للتحقق من حساب المطور وجهازه المعتمد"""
+    if getattr(sys, "frozen", False):
+        raise HttpError(403, "تم إلغاء بوابة المطور الفائق (SuperDev) في نسخة سطح المكتب.")
+
     from core.license_service import is_authorized_superdev_device
 
     user = getattr(request, "auth", None)
@@ -498,6 +509,9 @@ def check_superdev_access(request):
 
 @license_router.post("/superdev/authorize-device/", response={200: SuperDevAuthorizeDeviceOut, 403: dict}, auth=JWTAuth())
 def authorize_superdev_device(request, data: SuperDevAuthorizeDeviceIn):
+    if getattr(sys, "frozen", False):
+        return 403, {"message": "تم إلغاء بوابة المطور الفائق (SuperDev) في نسخة سطح المكتب."}
+
     match is_superdev_user(request.auth):
         case False:
             return 403, {"message": "الوصول مرفوض: غير مصرح لك بهذا الإجراء."}
@@ -749,3 +763,222 @@ def auto_setup_postgres(request, data: AutoSetupPostgresIn):
         }
     finally:
         _PG_SETUP_LOCK.release()
+
+
+# --- مركز التحديثات والصيانة (Updates Center) ---
+
+class ChangelogEntryOut(Schema):
+    version: str
+    date: str
+    title: str
+    highlights: List[str]
+
+
+class UpdateCheckOut(Schema):
+    current_version: str
+    latest_version: str
+    update_available: bool
+    status: str  # "up_to_date" | "update_available" | "offline"
+    channel: str
+    environment: str  # "desktop" | "web"
+    database_engine: str
+    release_name: str
+    release_notes: str
+    published_at: Optional[str] = None
+    download_url: str
+    actions_url: str
+    checked_at: str
+    message: str
+    changelog: List[ChangelogEntryOut]
+
+
+class ApplyMigrationsOut(Schema):
+    success: bool
+    message: str
+    details: Optional[str] = None
+    database_engine: str
+
+
+SYSTEM_CHANGELOG = [
+    {
+        "version": "1.0.0",
+        "date": "2026-12",
+        "title": "الإصدار الرسمي المتكامل لنظام RestoSystem للمطاعم والمقاهي",
+        "highlights": [
+            "نقطة بيع سريعة (POS) بدعم الدفع النقدي والبطاقة والآجل والطلبات المعلقة والباركود.",
+            "شاشة المطبخ المتزامنة (KDS) مع الجدولة الذكية لنزول الأطباق ومسارات الصالة والسفري والتوصيل.",
+            "إدارة المخزون والوصفات والجرد الفعلي وأوامر الشراء التلقائية مع متوسط التكلفة المرجح.",
+            "كشف هامش الربح (COGS)، تسوية الورديات، وحدة حساب وإخراج الزكاة، وفوترة ZATCA QR 80mm.",
+            "التحويل التلقائي للقاعدة المحلية SQLite3 عند عدم توفر PostgreSQL على جهاز العميل.",
+            "تطبيق سطح مكتب مستقل لنظام Windows عبر Tauri مع إخفاء أدوات المطورين (SuperDev).",
+        ],
+    },
+]
+
+
+def _get_current_app_version() -> str:
+    env_ver = (os.environ.get("RESTOSYSTEM_VERSION") or "").strip()
+    if env_ver:
+        return env_ver.lstrip("vV")
+
+    root_dir = Path(settings.BASE_DIR).parent
+    for cfg_path in [
+        root_dir / "restaurant-frontend" / "src-tauri" / "tauri.conf.json",
+        root_dir / "package.json",
+    ]:
+        try:
+            if cfg_path.exists():
+                parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+                ver = str(parsed.get("version") or "").strip()
+                if ver:
+                    return ver.lstrip("vV")
+        except Exception:
+            continue
+    return APP_FALLBACK_VERSION
+
+
+def _parse_semver(version_str: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", version_str or "")
+    if not nums:
+        return (0, 0, 0)
+    parts = [int(n) for n in nums[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _fetch_github_json(url: str, timeout: float = 4.5) -> tuple[int, Optional[dict]]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "RestoSystem-UpdateCenter/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as http_err:
+        return http_err.code, None
+    except Exception:
+        return 0, None
+
+
+@core_router.get("/updates/check/", response=UpdateCheckOut, auth=JWTAuth())
+def check_system_updates(request):
+    """فحص توفر إصدارات وتحديثات جديدة للنظام عبر GitHub Releases مع دعم العمل بدون إنترنت."""
+    _require_manager(request)
+
+    current_version = _get_current_app_version()
+    engine = connection.settings_dict.get("ENGINE", "")
+    db_engine = "PostgreSQL" if "postgresql" in engine else "SQLite3"
+    environment = "desktop" if getattr(sys, "frozen", False) else "web"
+    releases_page = f"https://github.com/{GITHUB_REPO}/releases"
+    actions_page = f"https://github.com/{GITHUB_REPO}/actions"
+    checked_at = timezone.now().isoformat()
+
+    latest_version = current_version
+    update_available = False
+    status_code_str = "up_to_date"
+    release_name = f"RestoSystem v{current_version}"
+    release_notes = "أنت تستخدم أحدث إصدار مستقر من نظام RestoSystem لإدارة المطاعم والمقاهي."
+    published_at: Optional[str] = None
+    download_url = releases_page
+    message = "النظام محدّث ويعمل على أحدث إصدار متاح."
+
+    http_status, release_data = _fetch_github_json(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    )
+
+    if http_status == 200 and isinstance(release_data, dict):
+        tag = str(release_data.get("tag_name") or current_version).strip()
+        latest_version = tag.lstrip("vV") or current_version
+        release_name = str(release_data.get("name") or f"RestoSystem v{latest_version}")
+        release_notes = str(release_data.get("body") or "").strip() or release_notes
+        published_at = release_data.get("published_at")
+        download_url = str(release_data.get("html_url") or releases_page)
+
+        for asset in release_data.get("assets") or []:
+            asset_name = str(asset.get("name") or "").lower()
+            if asset_name.endswith(".exe") and asset.get("browser_download_url"):
+                download_url = str(asset["browser_download_url"])
+                break
+
+        if _parse_semver(latest_version) > _parse_semver(current_version):
+            update_available = True
+            status_code_str = "update_available"
+            message = f"يتوفر إصدار جديد (v{latest_version}) جاهز للتحميل والتثبيت."
+        else:
+            status_code_str = "up_to_date"
+            message = f"النظام محدّث بالكامل على الإصدار الأخير (v{current_version})."
+    elif http_status == 404:
+        # لا توجد إصدارات رسمية منشورة (Releases) بعد — نتحقق من آخر تحديث في الفرع الرئيسي
+        commit_status, commit_data = _fetch_github_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/commits/main"
+        )
+        if commit_status == 200 and isinstance(commit_data, dict):
+            commit_info = commit_data.get("commit") or {}
+            commit_date = (commit_info.get("committer") or {}).get("date")
+            commit_msg = str(commit_info.get("message") or "").splitlines()[0]
+            published_at = commit_date
+            if commit_msg:
+                release_notes = f"آخر تحديث متاح في المستودع: {commit_msg}"
+            status_code_str = "up_to_date"
+            message = f"تم الاتصال بخادم التحديثات بنجاح. النظام يعمل على الإصدار الحالي (v{current_version})."
+        else:
+            status_code_str = "offline"
+            message = "تعذر الوصول إلى خادم التحديثات حالياً. يعمل النظام بشكل طبيعي في الوضع المحلي."
+    else:
+        status_code_str = "offline"
+        message = "تعذر الاتصال بخادم التحديثات (لا يوجد اتصال بالإنترنت). يعمل النظام بكفاءة في الوضع المحلي."
+
+    return {
+        "current_version": current_version,
+        "latest_version": latest_version,
+        "update_available": update_available,
+        "status": status_code_str,
+        "channel": "stable",
+        "environment": environment,
+        "database_engine": db_engine,
+        "release_name": release_name,
+        "release_notes": release_notes,
+        "published_at": published_at,
+        "download_url": download_url,
+        "actions_url": actions_page,
+        "checked_at": checked_at,
+        "message": message,
+        "changelog": SYSTEM_CHANGELOG,
+    }
+
+
+@core_router.post("/updates/apply-migrations/", response={200: ApplyMigrationsOut, 409: dict, 500: dict}, auth=JWTAuth())
+def apply_system_migrations(request):
+    """فحص وتطبيق أي تحديثات معلّقة على جداول قاعدة البيانات بأمان."""
+    _require_manager(request)
+
+    if not _MIGRATE_LOCK.acquire(blocking=False):
+        return 409, {"message": "عملية تحديث قاعدة البيانات قيد التنفيذ حالياً، يرجى الانتظار."}
+
+    engine = connection.settings_dict.get("ENGINE", "")
+    db_engine = "PostgreSQL" if "postgresql" in engine else "SQLite3"
+
+    try:
+        out = io.StringIO()
+        call_command("migrate", interactive=False, no_color=True, stdout=out)
+        output_text = out.getvalue().strip()
+        has_no_changes = "No migrations to apply" in output_text
+        msg = (
+            "قاعدة البيانات محدثة بالكامل ولا توجد جداول جديدة للتطبيق."
+            if has_no_changes
+            else "تم تحديث بنية جداول قاعدة البيانات وتطبيق التحديثات بنجاح!"
+        )
+        return {
+            "success": True,
+            "message": msg,
+            "details": output_text or "OK",
+            "database_engine": db_engine,
+        }
+    except Exception as e:
+        return 500, {"message": f"حدث خطأ أثناء تحديث قاعدة البيانات: {e}"}
+    finally:
+        _MIGRATE_LOCK.release()

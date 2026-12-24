@@ -6,6 +6,7 @@ import { useAuthStore } from '@/store/authStore';
 import { LayoutDashboard, Lock, User, Sun, Moon, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { RestoLogo } from '@/components/RestoLogo';
+import { isDesktopRuntime } from '@/lib/runtime';
 
 export default function LoginPage() {
     const { login, isLoading, isLoggedIn, error: storeError } = useAuthStore();
@@ -26,6 +27,7 @@ export default function LoginPage() {
     }, [isLoggedIn, router]);
 
     const isDark = mounted && (resolvedTheme === 'dark' || theme === 'dark');
+    const isDesktop = mounted && isDesktopRuntime();
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -133,22 +135,28 @@ export default function LoginPage() {
 
                     {/* Quick Demo Switcher */}
                     <div className="mt-5 pt-4 border-t border-gray-100 dark:border-gray-800/40 space-y-2">
-                        <span className="text-[10px] text-gray-400 font-bold block text-center">حسابات الدخول السريعة:</span>
-                        <div className="grid grid-cols-3 gap-1.5 text-[10px]">
-                            <button
-                                type="button"
-                                onClick={() => handleFillAccount('zafer', 'Password@123')}
-                                className="p-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold text-center transition cursor-pointer"
-                            >
-                                ⚡ ظافر (SuperDev)
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => handleFillAccount('ayoub', 'Password@123')}
-                                className="p-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-bold text-center transition cursor-pointer"
-                            >
-                                ⚡ أيوب (SuperDev)
-                            </button>
+                        <span className="text-[10px] text-gray-400 font-bold block text-center">
+                            {isDesktop ? 'دخول سريع للمدير:' : 'حسابات الدخول السريعة:'}
+                        </span>
+                        <div className={`grid ${isDesktop ? 'grid-cols-1' : 'grid-cols-3'} gap-1.5 text-[10px]`}>
+                            {!isDesktop && (
+                                <>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleFillAccount('zafer', 'Password@123')}
+                                        className="p-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold text-center transition cursor-pointer"
+                                    >
+                                        ⚡ ظافر (SuperDev)
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleFillAccount('ayoub', 'Password@123')}
+                                        className="p-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-bold text-center transition cursor-pointer"
+                                    >
+                                        ⚡ أيوب (SuperDev)
+                                    </button>
+                                </>
+                            )}
                             <button
                                 type="button"
                                 onClick={() => handleFillAccount('admin', 'Password@123')}
