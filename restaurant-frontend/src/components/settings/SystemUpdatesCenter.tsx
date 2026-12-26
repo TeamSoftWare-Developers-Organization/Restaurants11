@@ -17,13 +17,18 @@ import {
     Layers,
     GitBranch,
     Wifi,
+    Rocket,
+    FolderOpen,
+    Loader2,
 } from 'lucide-react';
 import {
     settingsService,
     SystemUpdateInfo,
     ApplyMigrationsResult,
+    UpdateDownloadStatus,
 } from '@/services/settingsService';
 import { isDesktopRuntime } from '@/lib/runtime';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const DEFAULT_GITHUB_REPO = 'TeamSoftWare-Developers-Organization/Restaurants11';
 
@@ -100,10 +105,20 @@ async function enrichFromDirectGitHub(base: SystemUpdateInfo): Promise<SystemUpd
     return base;
 }
 
+function formatBytes(bytes: number): string {
+    if (!bytes || bytes <= 0) return '0 MB';
+    const mb = bytes / (1024 * 1024);
+    return `${mb.toFixed(1)} MB`;
+}
+
 export default function SystemUpdatesCenter() {
     const [updateInfo, setUpdateInfo] = useState<SystemUpdateInfo | null>(null);
     const [checking, setChecking] = useState<boolean>(true);
     const [checkError, setCheckError] = useState<string | null>(null);
+
+    const [downloadState, setDownloadState] = useState<UpdateDownloadStatus | null>(null);
+    const [launchingInstaller, setLaunchingInstaller] = useState<boolean>(false);
+    const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
     const [migrating, setMigrating] = useState<boolean>(false);
     const [migrationResult, setMigrationResult] = useState<ApplyMigrationsResult | null>(null);
@@ -113,6 +128,138 @@ export default function SystemUpdatesCenter() {
     useEffect(() => {
         setIsDesktop(isDesktopRuntime());
     }, []);
+
+    const desktopMode = isDesktop || updateInfo?.environment === 'desktop';
+
+    const handleOpenExternalUrl = useCallback(async (url?: string | null) => {
+        const target = (url || '').trim();
+        if (!target) return;
+        setActionNotice(null);
+
+        if (!desktopMode) {
+            window.open(target, '_blank', 'noopener,noreferrer');
+            return;
+        }
+
+        // 1. المحاولة عبر أمر Tauri الأصلي (rundll32 / xdg-open)
+        try {
+            if (typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)) {
+                const { invoke } = await import('@tauri-apps/api/core');
+                await invoke('open_external_url', { url: target });
+                setActionNotice({ type: 'info', text: 'تم فتح الرابط في المتصفح الافتراضي.' });
+                return;
+            }
+        } catch {
+            // ننتقل للمحاولة عبر الخادم المحلي
+        }
+
+        // 2. المحاولة عبر الخادم المحلي Django (os.startfile على Windows)
+        try {
+            const res = await settingsService.openExternalUrl(target);
+            setActionNotice({ type: 'info', text: res.message || 'تم فتح الرابط في المتصفح الافتراضي.' });
+            return;
+        } catch {
+            // ننتقل لنسخ الرابط كحل احتياطي مضمون
+        }
+
+        const copied = await copyTextToClipboard(target);
+        window.open(target, '_blank', 'noopener,noreferrer');
+        setActionNotice({
+            type: copied ? 'info' : 'error',
+            text: copied
+                ? 'تم نسخ رابط التحديث إلى الحافظة — الصقه في المتصفح لبدء التحميل.'
+                : `تعذر فتح المتصفح تلقائياً. افتح الرابط يدوياً: ${target}`,
+        });
+    }, [desktopMode]);
+
+    // استرجاع حالة أي تحميل جارٍ أو مكتمل عند فتح مركز التحديثات
+    useEffect(() => {
+        let cancelled = false;
+        const loadDownloadState = async () => {
+            try {
+                const st = await settingsService.getUpdateDownloadStatus();
+                if (!cancelled && st && st.status !== 'idle') {
+                    setDownloadState(st);
+                }
+            } catch {
+                // تجاهل في حال عدم توفر النقطة على خادم قديم
+            }
+        };
+        void loadDownloadState();
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    // متابعة تقدم التحميل لحظياً أثناء التحميل
+    useEffect(() => {
+        if (downloadState?.status !== 'downloading') return;
+        const timer = window.setInterval(async () => {
+            try {
+                const st = await settingsService.getUpdateDownloadStatus();
+                setDownloadState(st);
+            } catch {
+                // الإبقاء على آخر حالة
+            }
+        }, 700);
+        return () => window.clearInterval(timer);
+    }, [downloadState?.status]);
+
+    const handleDownloadUpdate = useCallback(async () => {
+        if (!updateInfo?.download_url) return;
+        setActionNotice(null);
+
+        const isExeUrl = updateInfo.download_url.toLowerCase().endsWith('.exe');
+        if (!desktopMode || !isExeUrl) {
+            await handleOpenExternalUrl(updateInfo.download_url);
+            return;
+        }
+
+        try {
+            const st = await settingsService.startUpdateDownload(
+                updateInfo.download_url,
+                updateInfo.latest_version
+            );
+            setDownloadState(st);
+        } catch (err: any) {
+            const status = err?.response?.status;
+            // إذا كان الخادم المحلي أقدم أو رفض الطلب نفتح رابط التحميل مباشرة في المتصفح
+            if (status === 404 || status === 405) {
+                await handleOpenExternalUrl(updateInfo.download_url);
+                return;
+            }
+            setActionNotice({
+                type: 'error',
+                text:
+                    err?.response?.data?.message ||
+                    err?.message ||
+                    'تعذر بدء التحميل داخل التطبيق. جاري محاولة الفتح في المتصفح...',
+            });
+            await handleOpenExternalUrl(updateInfo.download_url);
+        }
+    }, [desktopMode, handleOpenExternalUrl, updateInfo]);
+
+    const handleLaunchInstaller = useCallback(async () => {
+        setLaunchingInstaller(true);
+        setActionNotice(null);
+        try {
+            const res = await settingsService.launchUpdateInstaller(downloadState?.file_path);
+            setActionNotice({
+                type: 'success',
+                text: res.message || 'تم تشغيل مثبّت التحديث بنجاح! أكمل الخطوات في نافذة التثبيت.',
+            });
+        } catch (err: any) {
+            setActionNotice({
+                type: 'error',
+                text:
+                    err?.response?.data?.message ||
+                    err?.message ||
+                    'تعذر تشغيل المثبّت تلقائياً. يمكنك تشغيله يدوياً من مجلد التنزيلات (Downloads).',
+            });
+        } finally {
+            setLaunchingInstaller(false);
+        }
+    }, [downloadState?.file_path]);
 
     const handleCheckUpdates = useCallback(async () => {
         setChecking(true);
@@ -258,17 +405,22 @@ export default function SystemUpdatesCenter() {
                         </button>
 
                         {updateInfo?.download_url && (
-                            <a
-                                href={updateInfo.download_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className={`flex items-center justify-center gap-2 px-5 py-3 rounded-2xl font-black text-xs sm:text-sm transition-all shadow-sm ${
+                            <button
+                                type="button"
+                                onClick={handleDownloadUpdate}
+                                disabled={downloadState?.status === 'downloading'}
+                                className={`flex items-center justify-center gap-2 px-5 py-3 rounded-2xl font-black text-xs sm:text-sm transition-all shadow-sm cursor-pointer disabled:opacity-70 ${
                                     updateInfo.update_available
                                         ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/25'
                                         : 'bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-200 dark:border-gray-700'
                                 }`}
                             >
-                                {updateInfo.update_available ? (
+                                {downloadState?.status === 'downloading' ? (
+                                    <>
+                                        <Loader2 className="w-4 h-4 animate-spin" />
+                                        <span>جاري التحميل ({downloadState.percent}%)...</span>
+                                    </>
+                                ) : updateInfo.update_available ? (
                                     <>
                                         <Download className="w-4 h-4" />
                                         <span>تحميل الإصدار v{updateInfo.latest_version}</span>
@@ -279,10 +431,107 @@ export default function SystemUpdatesCenter() {
                                         <span>إصدارات GitHub</span>
                                     </>
                                 )}
-                            </a>
+                            </button>
                         )}
                     </div>
                 </div>
+
+                {/* Live Download & Installer Progress Panel */}
+                {downloadState && downloadState.status !== 'idle' && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-white/95 dark:bg-gray-900/80 border border-emerald-200 dark:border-emerald-900/60 space-y-3 shadow-sm">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5">
+                                {downloadState.status === 'downloading' ? (
+                                    <Loader2 className="w-5 h-5 text-indigo-600 animate-spin shrink-0" />
+                                ) : downloadState.status === 'completed' ? (
+                                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                                ) : (
+                                    <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+                                )}
+                                <div>
+                                    <p className="text-xs sm:text-sm font-black text-gray-900 dark:text-white">
+                                        {downloadState.message}
+                                    </p>
+                                    {downloadState.file_path && (
+                                        <p className="text-[11px] font-mono text-gray-500 dark:text-gray-400 mt-0.5 break-all" dir="ltr">
+                                            {downloadState.file_path}
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                                {downloadState.status === 'completed' && (
+                                    <button
+                                        type="button"
+                                        onClick={handleLaunchInstaller}
+                                        disabled={launchingInstaller}
+                                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-black text-xs shadow-md shadow-emerald-600/20 cursor-pointer transition-all"
+                                    >
+                                        <Rocket className={`w-4 h-4 ${launchingInstaller ? 'animate-bounce' : ''}`} />
+                                        <span>{launchingInstaller ? 'جاري تشغيل المثبّت...' : 'تثبيت التحديث الآن'}</span>
+                                    </button>
+                                )}
+
+                                {updateInfo?.download_url && (
+                                    <button
+                                        type="button"
+                                        onClick={() => handleOpenExternalUrl(updateInfo.download_url)}
+                                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-xl font-bold text-xs cursor-pointer transition-all"
+                                    >
+                                        <FolderOpen className="w-3.5 h-3.5" />
+                                        <span>فتح عبر المتصفح</span>
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+
+                        {(downloadState.status === 'downloading' || downloadState.status === 'completed') && (
+                            <div className="space-y-1.5">
+                                <div className="w-full h-2.5 bg-gray-200 dark:bg-gray-800 rounded-full overflow-hidden">
+                                    <div
+                                        className={`h-full rounded-full transition-all duration-300 ${
+                                            downloadState.status === 'completed' ? 'bg-emerald-500' : 'bg-indigo-600'
+                                        }`}
+                                        style={{ width: `${Math.max(4, Math.min(100, downloadState.percent || 0))}%` }}
+                                    />
+                                </div>
+                                <div className="flex items-center justify-between text-[11px] font-bold text-gray-500 dark:text-gray-400 font-mono" dir="ltr">
+                                    <span>
+                                        {formatBytes(downloadState.downloaded_bytes)}
+                                        {downloadState.total_bytes > 0 ? ` / ${formatBytes(downloadState.total_bytes)}` : ''}
+                                    </span>
+                                    <span>{downloadState.percent}%</span>
+                                </div>
+                            </div>
+                        )}
+
+                        {downloadState.status === 'error' && downloadState.error && (
+                            <p className="text-[11px] font-mono text-rose-600 dark:text-rose-400" dir="ltr">
+                                {downloadState.error}
+                            </p>
+                        )}
+                    </div>
+                )}
+
+                {actionNotice && (
+                    <div
+                        className={`p-3.5 rounded-2xl border flex items-center gap-2.5 text-xs font-bold ${
+                            actionNotice.type === 'success'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                                : actionNotice.type === 'error'
+                                    ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300'
+                                    : 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-900/50 text-indigo-700 dark:text-indigo-300'
+                        }`}
+                    >
+                        {actionNotice.type === 'success' ? (
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        ) : (
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>{actionNotice.text}</span>
+                    </div>
+                )}
 
                 {/* GitHub Live Connection Strip */}
                 <div className="p-4 rounded-2xl bg-white/85 dark:bg-gray-900/60 border border-gray-200/80 dark:border-gray-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -295,16 +544,15 @@ export default function SystemUpdatesCenter() {
                             {updateInfo?.github_connected ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
                             {updateInfo?.github_connected ? 'مرتبط بخادم GitHub' : 'غير متصل بخادم GitHub'}
                         </span>
-                        <a
-                            href={`https://github.com/${repoName}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                        <button
+                            type="button"
+                            onClick={() => handleOpenExternalUrl(`https://github.com/${repoName}`)}
+                            className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                             dir="ltr"
                         >
                             <GitBranch className="w-3.5 h-3.5" />
                             <span>{repoName}</span>
-                        </a>
+                        </button>
                         {updateInfo?.latest_commit_sha && (
                             <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300" dir="ltr">
                                 #{updateInfo.latest_commit_sha}
@@ -313,15 +561,14 @@ export default function SystemUpdatesCenter() {
                     </div>
 
                     {updateInfo?.latest_build_url && (
-                        <a
-                            href={updateInfo.latest_build_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-black text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors shrink-0"
+                        <button
+                            type="button"
+                            onClick={() => handleOpenExternalUrl(updateInfo.latest_build_url)}
+                            className="inline-flex items-center gap-1.5 text-xs font-black text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors shrink-0 cursor-pointer"
                         >
                             <span>بناءات Windows (GitHub Actions)</span>
                             <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
+                        </button>
                     )}
                 </div>
 

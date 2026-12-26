@@ -65,6 +65,10 @@ jobs:
           $ver = "1.0.${{ github.run_number }}"
           $meta = @{ version = $ver; commit = "${{ github.sha }}" } | ConvertTo-Json
           Set-Content -Path "restaurantsApi\build_version.json" -Value $meta -Encoding UTF8
+          $tauriConfPath = "restaurant-frontend\src-tauri\tauri.conf.json"
+          $tauriConf = Get-Content -Path $tauriConfPath -Raw | ConvertFrom-Json
+          $tauriConf.version = $ver
+          $tauriConf | ConvertTo-Json -Depth 10 | Set-Content -Path $tauriConfPath -Encoding UTF8
 
       - name: Build Django backend sidecar (--tauri)
         run: restaurantsApi\venv\Scripts\python.exe build_backend.py --tauri

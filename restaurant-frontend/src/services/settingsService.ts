@@ -81,6 +81,25 @@ export interface ApplyMigrationsResult {
     database_engine: string;
 }
 
+export interface UpdateDownloadStatus {
+    status: 'idle' | 'downloading' | 'completed' | 'error';
+    version?: string | null;
+    download_url?: string | null;
+    file_path?: string | null;
+    file_name?: string | null;
+    downloaded_bytes: number;
+    total_bytes: number;
+    percent: number;
+    message: string;
+    error?: string | null;
+}
+
+export interface LaunchInstallerResult {
+    success: boolean;
+    message: string;
+    file_path?: string | null;
+}
+
 export const settingsService = {
     getSettings: async (): Promise<RestaurantSettings> => {
         const response = await api.get('/settings/');
@@ -110,6 +129,22 @@ export const settingsService = {
     },
     applyDatabaseMigrations: async (): Promise<ApplyMigrationsResult> => {
         const response = await api.post('/settings/updates/apply-migrations/', {}, { timeout: 30000 });
+        return response.data;
+    },
+    openExternalUrl: async (url: string): Promise<{ success: boolean; message: string }> => {
+        const response = await api.post('/settings/updates/open-url/', { url }, { timeout: 10000 });
+        return response.data;
+    },
+    startUpdateDownload: async (download_url: string, version?: string): Promise<UpdateDownloadStatus> => {
+        const response = await api.post('/settings/updates/download/', { download_url, version }, { timeout: 15000 });
+        return response.data;
+    },
+    getUpdateDownloadStatus: async (): Promise<UpdateDownloadStatus> => {
+        const response = await api.get('/settings/updates/download-status/', { timeout: 10000 });
+        return response.data;
+    },
+    launchUpdateInstaller: async (file_path?: string | null): Promise<LaunchInstallerResult> => {
+        const response = await api.post('/settings/updates/launch-installer/', { file_path: file_path || null }, { timeout: 15000 });
         return response.data;
     },
 };

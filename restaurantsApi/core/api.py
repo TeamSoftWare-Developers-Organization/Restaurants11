@@ -12,7 +12,9 @@ import tempfile
 import threading
 from typing import List, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -40,6 +42,19 @@ DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
 RESERVED_PG_DATABASES = {"postgres", "template0", "template1"}
 _PG_SETUP_LOCK = threading.Lock()
 _MIGRATE_LOCK = threading.Lock()
+_UPDATE_DOWNLOAD_LOCK = threading.Lock()
+_UPDATE_DOWNLOAD_STATE: dict = {
+    "status": "idle",
+    "version": None,
+    "download_url": None,
+    "file_path": None,
+    "file_name": None,
+    "downloaded_bytes": 0,
+    "total_bytes": 0,
+    "percent": 0,
+    "message": "",
+    "error": None,
+}
 APP_FALLBACK_VERSION = "1.0.0"
 GITHUB_REPO = "TeamSoftWare-Developers-Organization/Restaurants11"
 
@@ -806,6 +821,43 @@ class ApplyMigrationsOut(Schema):
     database_engine: str
 
 
+class OpenExternalUrlIn(Schema):
+    url: str
+
+
+class OpenExternalUrlOut(Schema):
+    success: bool
+    message: str
+
+
+class StartUpdateDownloadIn(Schema):
+    download_url: str
+    version: Optional[str] = None
+
+
+class UpdateDownloadStatusOut(Schema):
+    status: str  # idle | downloading | completed | error
+    version: Optional[str] = None
+    download_url: Optional[str] = None
+    file_path: Optional[str] = None
+    file_name: Optional[str] = None
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    percent: int = 0
+    message: str = ""
+    error: Optional[str] = None
+
+
+class LaunchInstallerIn(Schema):
+    file_path: Optional[str] = None
+
+
+class LaunchInstallerOut(Schema):
+    success: bool
+    message: str
+    file_path: Optional[str] = None
+
+
 SYSTEM_CHANGELOG = [
     {
         "version": "1.0.0",
@@ -1058,3 +1110,262 @@ def apply_system_migrations(request):
         return 500, {"message": f"حدث خطأ أثناء تحديث قاعدة البيانات: {e}"}
     finally:
         _MIGRATE_LOCK.release()
+
+
+def _is_trusted_update_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse((url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host == "github.com":
+        return parsed.path.lower().startswith(f"/{GITHUB_REPO.lower()}")
+    if host in {"objects.githubusercontent.com", "release-assets.githubusercontent.com"}:
+        return True
+    return False
+
+
+def _get_updates_download_dir() -> Path:
+    candidates = [
+        Path.home() / "Downloads",
+        Path(tempfile.gettempdir()) / "RestoSystem_Updates",
+    ]
+    for folder in candidates:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            test_file = folder / ".restosystem_write_test"
+            test_file.write_text("ok", encoding="utf-8")
+            test_file.unlink(missing_ok=True)
+            return folder
+        except Exception:
+            continue
+    fallback = Path(tempfile.gettempdir())
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def _open_url_in_os_browser(url: str) -> None:
+    if sys.platform == "win32":
+        os.startfile(url)  # type: ignore[attr-defined]
+    else:
+        webbrowser.open(url, new=2)
+
+
+def _download_update_worker(download_url: str, version_label: str, dest_path: Path) -> None:
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    headers = {
+        "User-Agent": "RestoSystem-UpdateCenter/1.0",
+        "Accept": "application/octet-stream, */*",
+    }
+    try:
+        try:
+            import requests as _requests
+            verify_ca: object = True
+            try:
+                import certifi
+                ca_path = certifi.where()
+                if ca_path and os.path.exists(ca_path):
+                    verify_ca = ca_path
+            except Exception:
+                verify_ca = True
+
+            with _requests.get(
+                download_url,
+                headers=headers,
+                stream=True,
+                timeout=(15, 60),
+                allow_redirects=True,
+                verify=verify_ca,
+            ) as resp:
+                resp.raise_for_status()
+                total_bytes = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with _UPDATE_DOWNLOAD_LOCK:
+                    _UPDATE_DOWNLOAD_STATE["total_bytes"] = total_bytes
+                    _UPDATE_DOWNLOAD_STATE["message"] = f"جاري تحميل الإصدار v{version_label}..."
+
+                with open(tmp_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        pct = int((downloaded * 100) / total_bytes) if total_bytes > 0 else 0
+                        with _UPDATE_DOWNLOAD_LOCK:
+                            _UPDATE_DOWNLOAD_STATE["downloaded_bytes"] = downloaded
+                            _UPDATE_DOWNLOAD_STATE["percent"] = min(pct, 99)
+        except ImportError:
+            req = urllib.request.Request(download_url, headers=headers)
+            ctx = _build_ssl_context()
+            with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+                total_bytes = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with _UPDATE_DOWNLOAD_LOCK:
+                    _UPDATE_DOWNLOAD_STATE["total_bytes"] = total_bytes
+                with open(tmp_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        pct = int((downloaded * 100) / total_bytes) if total_bytes > 0 else 0
+                        with _UPDATE_DOWNLOAD_LOCK:
+                            _UPDATE_DOWNLOAD_STATE["downloaded_bytes"] = downloaded
+                            _UPDATE_DOWNLOAD_STATE["percent"] = min(pct, 99)
+
+        if not tmp_path.exists() or tmp_path.stat().st_size < 1024 * 100:
+            raise RuntimeError("الملف الذي تم تحميله غير مكتمل أو غير صالح.")
+
+        if dest_path.exists():
+            try:
+                dest_path.unlink()
+            except Exception:
+                pass
+        tmp_path.replace(dest_path)
+        final_size = dest_path.stat().st_size
+
+        with _UPDATE_DOWNLOAD_LOCK:
+            _UPDATE_DOWNLOAD_STATE.update(
+                {
+                    "status": "completed",
+                    "file_path": str(dest_path),
+                    "file_name": dest_path.name,
+                    "downloaded_bytes": final_size,
+                    "total_bytes": final_size,
+                    "percent": 100,
+                    "message": f"تم تحميل الإصدار v{version_label} بنجاح! اضغط على «تثبيت التحديث الآن» للبدء.",
+                    "error": None,
+                }
+            )
+    except Exception as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        with _UPDATE_DOWNLOAD_LOCK:
+            _UPDATE_DOWNLOAD_STATE.update(
+                {
+                    "status": "error",
+                    "error": str(exc),
+                    "message": "تعذر إكمال تحميل ملف التحديث. يمكنك إعادة المحاولة أو التحميل عبر المتصفح.",
+                }
+            )
+
+
+@core_router.post("/updates/open-url/", response={200: OpenExternalUrlOut, 400: dict, 500: dict}, auth=JWTAuth())
+def open_update_external_url(request, payload: OpenExternalUrlIn):
+    """فتح رابط GitHub أو رابط تحميل التحديث مباشرة في المتصفح الافتراضي للنظام."""
+    _require_manager(request)
+    url = (payload.url or "").strip()
+    if not _is_trusted_update_url(url):
+        return 400, {"message": "الرابط غير مسموح به. يُسمح فقط بروابط مستودع RestoSystem الرسمية على GitHub."}
+    try:
+        _open_url_in_os_browser(url)
+        return {"success": True, "message": "تم فتح الرابط في المتصفح الافتراضي بنجاح."}
+    except Exception as exc:
+        return 500, {"message": f"تعذر فتح الرابط تلقائياً: {exc}"}
+
+
+@core_router.post("/updates/download/", response={200: UpdateDownloadStatusOut, 400: dict}, auth=JWTAuth())
+def start_system_update_download(request, payload: StartUpdateDownloadIn):
+    """بدء تحميل ملف مثبّت التحديث (.exe) من GitHub في الخلفية مع تتبع التقدم."""
+    _require_manager(request)
+    download_url = (payload.download_url or "").strip()
+    if not _is_trusted_update_url(download_url):
+        return 400, {"message": "رابط تحميل التحديث غير موثوق."}
+
+    clean_version = re.sub(r"[^0-9A-Za-z._-]", "", (payload.version or "latest").lstrip("vV")) or "latest"
+    file_name = f"RestoSystem_v{clean_version}_x64-setup.exe"
+    dest_dir = _get_updates_download_dir()
+    dest_path = dest_dir / file_name
+
+    with _UPDATE_DOWNLOAD_LOCK:
+        if _UPDATE_DOWNLOAD_STATE.get("status") == "downloading":
+            return dict(_UPDATE_DOWNLOAD_STATE)
+
+        if dest_path.exists() and dest_path.stat().st_size > 1024 * 1024:
+            size_bytes = dest_path.stat().st_size
+            _UPDATE_DOWNLOAD_STATE.update(
+                {
+                    "status": "completed",
+                    "version": clean_version,
+                    "download_url": download_url,
+                    "file_path": str(dest_path),
+                    "file_name": dest_path.name,
+                    "downloaded_bytes": size_bytes,
+                    "total_bytes": size_bytes,
+                    "percent": 100,
+                    "message": f"ملف التحديث v{clean_version} محمّل مسبقاً وجاهز للتثبيت الآن.",
+                    "error": None,
+                }
+            )
+            return dict(_UPDATE_DOWNLOAD_STATE)
+
+        _UPDATE_DOWNLOAD_STATE.update(
+            {
+                "status": "downloading",
+                "version": clean_version,
+                "download_url": download_url,
+                "file_path": str(dest_path),
+                "file_name": dest_path.name,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "percent": 0,
+                "message": f"جاري الاتصال بخادم GitHub لتحميل الإصدار v{clean_version}...",
+                "error": None,
+            }
+        )
+        snapshot = dict(_UPDATE_DOWNLOAD_STATE)
+
+    worker = threading.Thread(
+        target=_download_update_worker,
+        args=(download_url, clean_version, dest_path),
+        daemon=True,
+    )
+    worker.start()
+    return snapshot
+
+
+@core_router.get("/updates/download-status/", response=UpdateDownloadStatusOut, auth=JWTAuth())
+def get_system_update_download_status(request):
+    """إرجاع حالة وتقدم تحميل التحديث الحالي."""
+    _require_manager(request)
+    with _UPDATE_DOWNLOAD_LOCK:
+        return dict(_UPDATE_DOWNLOAD_STATE)
+
+
+@core_router.post("/updates/launch-installer/", response={200: LaunchInstallerOut, 400: dict, 404: dict, 500: dict}, auth=JWTAuth())
+def launch_system_update_installer(request, payload: LaunchInstallerIn):
+    """تشغيل ملف مثبّت التحديث المحمّل على نظام Windows عبر ShellExecute لدعم صلاحيات UAC."""
+    _require_manager(request)
+    with _UPDATE_DOWNLOAD_LOCK:
+        candidate = (payload.file_path or _UPDATE_DOWNLOAD_STATE.get("file_path") or "").strip()
+
+    if not candidate:
+        return 400, {"message": "لم يتم تحميل ملف تحديث بعد."}
+
+    target_path = Path(candidate).resolve()
+    if not target_path.exists() or not target_path.is_file():
+        return 404, {"message": "لم يتم العثور على ملف المثبّت. يرجى إعادة التحميل."}
+
+    if target_path.suffix.lower() != ".exe" or not target_path.name.startswith("RestoSystem_"):
+        return 400, {"message": "الملف المحدد ليس مثبّتاً رسمياً لنظام RestoSystem."}
+
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(target_path))  # type: ignore[attr-defined]
+            return {
+                "success": True,
+                "message": "تم تشغيل معالج تثبيت التحديث! يرجى الموافقة على نافذة Windows (UAC) وإكمال التثبيت.",
+                "file_path": str(target_path),
+            }
+        return {
+            "success": True,
+            "message": f"تم حفظ ملف التحديث في: {target_path}",
+            "file_path": str(target_path),
+        }
+    except Exception as exc:
+        return 500, {"message": f"تعذر تشغيل المثبّت تلقائياً ({exc}). يمكنك تشغيله يدوياً من مجلد التنزيلات: {target_path}"}
