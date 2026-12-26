@@ -261,7 +261,7 @@ export default function PurchasesPage() {
               دليل الموردين
             </Link>
             <Link
-              href="/purchases/returns"
+              href="/purchase-returns"
               className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200/60 dark:border-rose-900/40 px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs transition active:scale-95"
             >
               <RotateCcw className="w-4 h-4 text-rose-500" />

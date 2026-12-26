@@ -106,7 +106,7 @@ const links = [
 
     { label: 'فواتير المشتريات', icon: ShoppingCart, href: '/purchases', color: 'emerald', perm: 'inventory' },
 
-    { label: 'مرتجع المشتريات', icon: RotateCcw, href: '/purchases/returns', color: 'rose', perm: 'inventory' },
+    { label: 'مرتجع المشتريات', icon: RotateCcw, href: '/purchase-returns', color: 'rose', perm: 'inventory' },
 
     { label: 'قائمة الطعام', icon: ChefHat, href: '/menu', color: 'violet', perm: 'menu' },
 
@@ -520,7 +520,12 @@ export default function Sidebar({ className }: SidebarProps) {
 
                                 const Icon = link.icon;
 
-                                const isActive = pathname === link.href || (link.href === '/stock' && pathname === '/');
+                                const normalizedPath = (pathname || '/').replace(/\/+$/, '') || '/';
+                                const normalizedHref = link.href.replace(/\/+$/, '') || '/';
+                                const isActive =
+                                    normalizedPath === normalizedHref ||
+                                    (normalizedHref === '/purchase-returns' && normalizedPath === '/purchases/returns') ||
+                                    (normalizedHref === '/stock' && normalizedPath === '/');
 
 
 

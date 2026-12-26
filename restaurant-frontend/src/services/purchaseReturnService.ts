@@ -48,10 +48,20 @@ export interface CreatePurchaseReturnInput {
   }[];
 }
 
+function normalizeList<T>(data: unknown): T[] {
+  if (Array.isArray(data)) return data as T[];
+  if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.results)) return obj.results as T[];
+    if (Array.isArray(obj.items)) return obj.items as T[];
+  }
+  return [];
+}
+
 export const purchaseReturnService = {
   getReturns: async (): Promise<PurchaseReturn[]> => {
     const res = await api.get("/purchases/returns/");
-    return res.data;
+    return normalizeList<PurchaseReturn>(res.data);
   },
 
   createReturn: async (data: CreatePurchaseReturnInput): Promise<{ status: string; return_id: number; return_number: string; total: number }> => {
@@ -61,16 +71,16 @@ export const purchaseReturnService = {
 
   getSuppliers: async () => {
     const res = await api.get("/suppliers/");
-    return res.data;
+    return normalizeList<any>(res.data);
   },
 
   getInvoices: async () => {
     const res = await api.get("/purchases/");
-    return res.data;
+    return normalizeList<any>(res.data);
   },
 
   getIngredients: async () => {
     const res = await api.get("/inventory/ingredients/");
-    return res.data;
+    return normalizeList<any>(res.data);
   }
 };
