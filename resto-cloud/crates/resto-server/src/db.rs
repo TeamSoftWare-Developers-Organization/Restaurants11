@@ -73,6 +73,7 @@ mod tests {
             cors_allowed_origins: vec![],
             openbao: None,
             grpc: None,
+            delivery_qr: None,
         };
         let pool = create_pg_pool(&cfg).await.expect("connect test db");
 

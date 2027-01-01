@@ -1,4 +1,5 @@
 pub mod delivery;
+pub mod delivery_qr;
 pub mod ledger;
 pub mod license;
 pub mod loyalty;

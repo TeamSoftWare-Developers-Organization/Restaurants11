@@ -203,6 +203,24 @@ pub struct DriverSettlementOut {
     pub treasury_receipt_no: String,
 }
 
+#[derive(SimpleObject)]
+pub struct PickupQrIssueOut {
+    pub assignment_id: Uuid,
+    pub order_id: Uuid,
+    pub invoice_number: String,
+    pub qr_token: String,
+    pub expires_at: String,
+}
+
+#[derive(SimpleObject)]
+pub struct DeliveryCompletionOut {
+    pub assignment_id: Uuid,
+    pub order_id: Uuid,
+    pub status: String,
+    pub custody_item_id: Uuid,
+    pub loyalty_emitted: bool,
+}
+
 #[derive(InputObject)]
 pub struct IssueLicenseInput {
     pub machine_id: String,
@@ -1214,6 +1232,133 @@ impl MutationRoot {
             driver_payout_due_minor: s.driver_payout_due_minor,
             variance_minor: s.variance_minor,
             treasury_receipt_no: s.treasury_receipt_no,
+        })
+    }
+
+    async fn issue_delivery_pickup_qr(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+    ) -> GqlResult<PickupQrIssueOut> {
+        let user = require_user(ctx)?;
+        if !(user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER"))
+        {
+            return Err(GqlError::new("الوصول مرفوض: إصدار QR متاح للكاشير والمدير فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let r = svc
+            .issue_pickup_qr(user.tenant_id, order_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(PickupQrIssueOut {
+            assignment_id: r.assignment_id,
+            order_id: r.order_id,
+            invoice_number: r.invoice_number,
+            qr_token: r.qr_token,
+            expires_at: r.expires_at,
+        })
+    }
+
+    async fn rotate_delivery_pickup_qr(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        reason: String,
+    ) -> GqlResult<PickupQrIssueOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let r = svc
+            .rotate_pickup_qr(user.tenant_id, order_id, &reason)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(PickupQrIssueOut {
+            assignment_id: r.assignment_id,
+            order_id: r.order_id,
+            invoice_number: r.invoice_number,
+            qr_token: r.qr_token,
+            expires_at: r.expires_at,
+        })
+    }
+
+    async fn scan_delivery_pickup_qr(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        qr_token: String,
+    ) -> GqlResult<ActiveDeliveryOut> {
+        let user = require_user(ctx)?;
+        if !user.role.eq_ignore_ascii_case("DRIVER") {
+            return Err(GqlError::new("الوصول مرفوض: مسح QR متاح للسائقين فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let d = svc
+            .verify_pickup_qr_and_start_delivery(user.tenant_id, user.user_id, order_id, &qr_token)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(ActiveDeliveryOut {
+            order_id: d.order_id,
+            invoice_number: d.invoice_number,
+            status: d.status,
+            branch_name: d.branch_name,
+            area_label: d.area_label,
+            payment_mode: d.payment_mode,
+            order_total_minor: d.order_total_minor,
+            delivery_fee_minor: d.delivery_fee_minor,
+            customer_name: d.customer_name,
+            customer_phone: d.customer_phone,
+            customer_address_full: d.customer_address_full,
+            customer_lat: d.customer_lat,
+            customer_lng: d.customer_lng,
+        })
+    }
+
+    async fn complete_delivery_order(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        note: Option<String>,
+    ) -> GqlResult<DeliveryCompletionOut> {
+        let user = require_user(ctx)?;
+        if !user.role.eq_ignore_ascii_case("DRIVER") {
+            return Err(GqlError::new("الوصول مرفوض: إتمام التسليم متاح للسائقين فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let r = svc
+            .complete_delivery_order(user.tenant_id, user.user_id, order_id, note.as_deref())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(DeliveryCompletionOut {
+            assignment_id: r.assignment_id,
+            order_id: r.order_id,
+            status: r.status,
+            custody_item_id: r.custody_item_id,
+            loyalty_emitted: r.loyalty_emitted,
         })
     }
 

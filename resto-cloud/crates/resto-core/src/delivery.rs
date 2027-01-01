@@ -45,6 +45,14 @@ impl DeliveryStatus {
                 | (Self::Locked, Self::Cancelled)
         )
     }
+
+    /// انتقالات الحالة المسموحة في المهمة #20 (تحقّق QR HMAC -> تسليم مكتمل، دون قفز مباشر).
+    pub fn can_transition_task20(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Locked, Self::OutForDelivery) | (Self::OutForDelivery, Self::Delivered)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

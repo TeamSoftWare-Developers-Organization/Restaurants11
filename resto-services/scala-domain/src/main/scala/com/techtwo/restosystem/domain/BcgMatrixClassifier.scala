@@ -1,6 +1,7 @@
 package com.techtwo.restosystem.domain
 
 import scala.math.BigDecimal.RoundingMode
+import java.math.MathContext
 
 enum BcgCategory:
   case STAR, PLOWHORSE, PUZZLE, DOG

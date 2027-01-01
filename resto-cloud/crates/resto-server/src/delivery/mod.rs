@@ -1,4 +1,5 @@
 pub mod lock;
+pub mod qr;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,9 +18,13 @@ use uuid::Uuid;
 
 use crate::db;
 use crate::delivery::lock::{DistributedLock, LockAcquireOutcome, NoopDistributedLock};
+use crate::ledger::AuditLedgerService;
 use crate::grpc::proto::{DriverDispatchEvent, DriverDispatchEventType};
 use crate::grpc::EventHub;
-use crate::ledger::AuditLedgerService;
+use resto_core::delivery_qr::PickupQrClaims;
+use resto_core::loyalty::OrderDeliveredLoyaltyEvent;
+use crate::delivery::qr::DeliveryQrSigner;
+use crate::loyalty::LoyaltyEventConsumer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryError {
@@ -110,12 +115,32 @@ pub struct DriverSettlementDto {
     pub treasury_receipt_no: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickupQrIssueDto {
+    pub assignment_id: Uuid,
+    pub order_id: Uuid,
+    pub invoice_number: String,
+    pub qr_token: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryCompletionDto {
+    pub assignment_id: Uuid,
+    pub order_id: Uuid,
+    pub status: String,
+    pub custody_item_id: Uuid,
+    pub loyalty_emitted: bool,
+}
+
 #[derive(Clone)]
 pub struct DeliveryService {
     pub pool: PgPool,
     pub dist_lock: Arc<dyn DistributedLock>,
     pub ledger: Option<Arc<AuditLedgerService>>,
     pub hub: Option<EventHub>,
+    pub qr_signer: Option<Arc<DeliveryQrSigner>>,
+    pub loyalty_consumer: Option<Arc<dyn LoyaltyEventConsumer>>,
 }
 
 impl DeliveryService {
@@ -130,6 +155,8 @@ impl DeliveryService {
             dist_lock: dist_lock.unwrap_or_else(|| Arc::new(NoopDistributedLock)),
             ledger,
             hub,
+            qr_signer: None,
+            loyalty_consumer: None,
         }
     }
 
@@ -582,6 +609,446 @@ impl DeliveryService {
             driver_payout_due_minor: payout_total,
             variance_minor,
             treasury_receipt_no: clean_receipt.to_string(),
+        })
+    }
+
+    /// إصدار رمز QR الاستلام للطباعة الحرارية 80mm (حصرياً لـ CASHIER / MANAGER — لا يُعاد للسائق أبداً).
+    pub async fn issue_pickup_qr(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<PickupQrIssueDto, DeliveryError> {
+        let signer = self
+            .qr_signer
+            .as_ref()
+            .ok_or(DeliveryError::Forbidden("مفتاح توقيع QR الاستلام غير مهيأ."))?;
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(signer.config.ttl_seconds);
+
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        let row = sqlx::query(
+            "SELECT id, invoice_number, status, pickup_qr_nonce, pickup_qr_consumed_at, pickup_qr_locked \
+             FROM delivery_assignments WHERE tenant_id = $1 AND order_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::NotFound("طلب التوصيل غير موجود."))?;
+
+        let status: String = row.try_get("status").map_err(|_| DeliveryError::Database)?;
+        let consumed: Option<chrono::DateTime<Utc>> = row.try_get("pickup_qr_consumed_at").ok().flatten();
+        let locked: bool = row.try_get("pickup_qr_locked").unwrap_or(false);
+        if !(status == "READY" || status == "LOCKED") || consumed.is_some() || locked {
+            return Err(DeliveryError::Conflict("لا يمكن إصدار رمز QR لهذا الطلب في حالته الحالية."));
+        }
+
+        let assignment_id: Uuid = row.try_get("id").map_err(|_| DeliveryError::Database)?;
+        let invoice_number: String = row.try_get("invoice_number").map_err(|_| DeliveryError::Database)?;
+        let nonce: Uuid = row.try_get("pickup_qr_nonce").map_err(|_| DeliveryError::Database)?;
+
+        sqlx::query(
+            "UPDATE delivery_assignments SET pickup_qr_key_version = $1, pickup_qr_expires_at = $2, updated_at = NOW() \
+             WHERE tenant_id = $3 AND id = $4",
+        )
+        .bind(signer.config.active_version as i32)
+        .bind(expires_at)
+        .bind(tenant_id.as_uuid())
+        .bind(assignment_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        tx.commit().await.map_err(|_| DeliveryError::Database)?;
+
+        let claims = PickupQrClaims {
+            tenant_id: tenant_id.as_uuid(),
+            assignment_id,
+            order_id,
+            invoice_number: invoice_number.clone(),
+            pickup_qr_nonce: nonce,
+            expires_at_epoch_s: expires_at.timestamp(),
+        };
+        let qr_token = signer
+            .sign(&claims)
+            .map_err(|_| DeliveryError::InvalidInput("تعذر توقيع رمز QR."))?;
+
+        Ok(PickupQrIssueDto {
+            assignment_id,
+            order_id,
+            invoice_number,
+            qr_token,
+            expires_at: expires_at.to_rfc3339(),
+        })
+    }
+
+    /// تدوير nonce رمز QR لإبطال أي إيصال مسرّب أو فك قفل المحاولات الفاشلة (MANAGER فقط).
+    pub async fn rotate_pickup_qr(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        reason: &str,
+    ) -> Result<PickupQrIssueDto, DeliveryError> {
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            return Err(DeliveryError::InvalidInput("يجب إدخال سبب تدوير رمز QR."));
+        }
+        let signer = self
+            .qr_signer
+            .as_ref()
+            .ok_or(DeliveryError::Forbidden("مفتاح توقيع QR غير مهيأ."))?;
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(signer.config.ttl_seconds);
+        let new_nonce = Uuid::new_v4();
+
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        let row = sqlx::query(
+            "UPDATE delivery_assignments \
+             SET pickup_qr_nonce = $1, pickup_qr_key_version = $2, pickup_qr_expires_at = $3, \
+                 pickup_qr_failed_attempts = 0, pickup_qr_locked = FALSE, updated_at = NOW() \
+             WHERE tenant_id = $4 AND order_id = $5 AND status IN ('READY', 'LOCKED') AND pickup_qr_consumed_at IS NULL \
+             RETURNING id, invoice_number",
+        )
+        .bind(new_nonce)
+        .bind(signer.config.active_version as i32)
+        .bind(expires_at)
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::Conflict("لا يمكن تدوير رمز QR لهذا الطلب."))?;
+
+        let assignment_id: Uuid = row.try_get("id").map_err(|_| DeliveryError::Database)?;
+        let invoice_number: String = row.try_get("invoice_number").map_err(|_| DeliveryError::Database)?;
+
+        if let Some(ref ledger) = self.ledger {
+            let payload = serde_json::json!({
+                "action": "QR_ROTATED",
+                "assignment_id": assignment_id.to_string(),
+                "order_id": order_id.to_string(),
+                "reason": clean_reason,
+            })
+            .to_string();
+            ledger
+                .append_in_tx(&mut tx, tenant_id, "DELIVERY", assignment_id, &payload, now.timestamp_millis())
+                .await
+                .map_err(|_| DeliveryError::Database)?;
+        }
+        tx.commit().await.map_err(|_| DeliveryError::Database)?;
+
+        let claims = PickupQrClaims {
+            tenant_id: tenant_id.as_uuid(),
+            assignment_id,
+            order_id,
+            invoice_number: invoice_number.clone(),
+            pickup_qr_nonce: new_nonce,
+            expires_at_epoch_s: expires_at.timestamp(),
+        };
+        let qr_token = signer
+            .sign(&claims)
+            .map_err(|_| DeliveryError::InvalidInput("تعذر توقيع رمز QR."))?;
+
+        Ok(PickupQrIssueDto {
+            assignment_id,
+            order_id,
+            invoice_number,
+            qr_token,
+            expires_at: expires_at.to_rfc3339(),
+        })
+    }
+
+    /// مسح رمز QR الاستلام -> الانتقال إلى `OUT_FOR_DELIVERY` وكشف موقع الزبون (`lat/lng`) للسائق الفائز فقط.
+    /// مُستثنى من `Write-Guard` لعدم تعليق طلب `LOCKED` فعلي عند تحوّل الاشتراك إلى `SUSPENDED`.
+    pub async fn verify_pickup_qr_and_start_delivery(
+        &self,
+        tenant_id: TenantId,
+        driver_user_id: Uuid,
+        order_id: Uuid,
+        scanned_qr_token: &str,
+    ) -> Result<ActiveDeliveryDto, DeliveryError> {
+        let signer = self
+            .qr_signer
+            .as_ref()
+            .ok_or(DeliveryError::Forbidden("مفتاح التحقق من QR غير مهيأ."))?;
+        let now = Utc::now();
+
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        sqlx::query("SET LOCAL lock_timeout = '3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        let driver_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM drivers WHERE tenant_id = $1 AND user_id = $2 AND is_active = TRUE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(driver_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::Forbidden("حساب السائق غير مسجل أو غير فعّال."))?;
+
+        let r = sqlx::query(
+            "SELECT id, invoice_number, branch_name, area_label, payment_mode, order_total_minor, delivery_fee_minor, \
+                    status, driver_id, pickup_qr_nonce, pickup_qr_expires_at, pickup_qr_consumed_at, \
+                    pickup_qr_failed_attempts, pickup_qr_locked, customer_name, customer_phone, \
+                    customer_address_full, customer_lat::text AS lat_txt, customer_lng::text AS lng_txt \
+             FROM delivery_assignments WHERE tenant_id = $1 AND order_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::NotFound("طلب التوصيل غير موجود."))?;
+
+        let assignment_id: Uuid = r.try_get("id").map_err(|_| DeliveryError::Database)?;
+        let status: String = r.try_get("status").map_err(|_| DeliveryError::Database)?;
+        let assigned_driver: Option<Uuid> = r.try_get("driver_id").ok().flatten();
+        if status != "LOCKED" || assigned_driver != Some(driver_id) {
+            return Err(DeliveryError::Conflict("الطلب غير محجوز لهذا السائق أو تم استلامه مسبقاً."));
+        }
+
+        let consumed: Option<chrono::DateTime<Utc>> = r.try_get("pickup_qr_consumed_at").ok().flatten();
+        let locked: bool = r.try_get("pickup_qr_locked").unwrap_or(false);
+        if consumed.is_some() || locked {
+            return Err(DeliveryError::Conflict("تم استهلاك أو قفل رمز QR لهذا الطلب. راجع المدير لتدويره."));
+        }
+
+        let invoice_number: String = r.try_get("invoice_number").map_err(|_| DeliveryError::Database)?;
+        let nonce: Uuid = r.try_get("pickup_qr_nonce").map_err(|_| DeliveryError::Database)?;
+        let exp: Option<chrono::DateTime<Utc>> = r.try_get("pickup_qr_expires_at").ok().flatten();
+        let failed_attempts: i32 = r.try_get("pickup_qr_failed_attempts").unwrap_or(0);
+
+        let expected_claims = PickupQrClaims {
+            tenant_id: tenant_id.as_uuid(),
+            assignment_id,
+            order_id,
+            invoice_number: invoice_number.clone(),
+            pickup_qr_nonce: nonce,
+            expires_at_epoch_s: exp.map(|e| e.timestamp()).unwrap_or(0),
+        };
+
+        if signer.verify(scanned_qr_token, &expected_claims, now.timestamp()).is_err() {
+            let new_attempts = failed_attempts + 1;
+            let lock_now = new_attempts >= signer.config.max_failed_attempts;
+            sqlx::query(
+                "UPDATE delivery_assignments SET pickup_qr_failed_attempts = $1, pickup_qr_locked = $2, updated_at = NOW() \
+                 WHERE tenant_id = $3 AND id = $4",
+            )
+            .bind(new_attempts)
+            .bind(lock_now)
+            .bind(tenant_id.as_uuid())
+            .bind(assignment_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+            // COMMIT للعداد قبل إرجاع الخطأ حتى لا يتراجع القفل مع rollback!
+            let _ = tx.commit().await;
+            return Err(DeliveryError::InvalidInput("رمز QR غير مطابق لهذا الطلب أو منتهي الصلاحية."));
+        }
+
+        sqlx::query(
+            "UPDATE delivery_assignments \
+             SET status = 'OUT_FOR_DELIVERY', picked_up_at = NOW(), pickup_qr_consumed_at = NOW(), version = version + 1, updated_at = NOW() \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(assignment_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+
+        if let Some(ref ledger) = self.ledger {
+            let payload = serde_json::json!({
+                "action": "PICKED_UP",
+                "assignment_id": assignment_id.to_string(),
+                "order_id": order_id.to_string(),
+                "driver_id": driver_id.to_string(),
+            })
+            .to_string();
+            ledger
+                .append_in_tx(&mut tx, tenant_id, "DELIVERY", assignment_id, &payload, now.timestamp_millis())
+                .await
+                .map_err(|_| DeliveryError::Database)?;
+        }
+
+        tx.commit().await.map_err(|_| DeliveryError::Database)?;
+
+        let branch_name: String = r.try_get("branch_name").map_err(|_| DeliveryError::Database)?;
+        let area_label: String = r.try_get("area_label").map_err(|_| DeliveryError::Database)?;
+        if let Some(ref hub) = self.hub {
+            hub.publish_driver(DriverDispatchEvent {
+                tenant_id: tenant_id.to_string(),
+                driver_id: driver_user_id.to_string(),
+                event_type: DriverDispatchEventType::OrderPickedUp as i32,
+                order_ref: invoice_number.clone(),
+                branch_name: branch_name.clone(),
+                approx_area: area_label.clone(),
+                approx_distance_km: String::new(),
+                delivery_fee_decimal: String::new(),
+                event_epoch_ms: now.timestamp_millis(),
+            });
+        }
+
+        Ok(ActiveDeliveryDto {
+            order_id,
+            invoice_number,
+            status: "OUT_FOR_DELIVERY".to_string(),
+            branch_name,
+            area_label,
+            payment_mode: r.try_get("payment_mode").map_err(|_| DeliveryError::Database)?,
+            order_total_minor: r.try_get("order_total_minor").map_err(|_| DeliveryError::Database)?,
+            delivery_fee_minor: r.try_get("delivery_fee_minor").map_err(|_| DeliveryError::Database)?,
+            customer_name: r.try_get("customer_name").ok().flatten(),
+            customer_phone: r.try_get("customer_phone").ok().flatten(),
+            customer_address_full: r.try_get("customer_address_full").ok().flatten(),
+            customer_lat: r.try_get("lat_txt").ok().flatten(),
+            customer_lng: r.try_get("lng_txt").ok().flatten(),
+        })
+    }
+
+    /// إتمام التسليم (`OUT_FOR_DELIVERY -> DELIVERED`) + إنشاء العهدة ذرياً + إطلاق حدث الولاء بعد COMMIT.
+    /// مُستثنى من `Write-Guard` لعدم تعليق عهدة طلب جارٍ عند `SUSPENDED`.
+    pub async fn complete_delivery_order(
+        &self,
+        tenant_id: TenantId,
+        driver_user_id: Uuid,
+        order_id: Uuid,
+        completion_note: Option<&str>,
+    ) -> Result<DeliveryCompletionDto, DeliveryError> {
+        let now = Utc::now();
+        let loyalty_idem = Uuid::new_v4();
+
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        sqlx::query("SET LOCAL lock_timeout = '3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        // ترتيب الأقفال الثابت: drivers -> delivery_assignments -> driver_custody_items -> tenant_chain_heads
+        let driver_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM drivers WHERE tenant_id = $1 AND user_id = $2 AND is_active = TRUE FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(driver_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::Forbidden("حساب السائق غير مسجل أو غير فعّال."))?;
+
+        let a_row = sqlx::query(
+            "SELECT id, status, driver_id, order_subtotal_minor, delivery_fee_minor, customer_id, customer_phone, default_settlement_mode \
+             FROM delivery_assignments WHERE tenant_id = $1 AND order_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::NotFound("طلب التوصيل غير موجود."))?;
+
+        let assignment_id: Uuid = a_row.try_get("id").map_err(|_| DeliveryError::Database)?;
+        let status: String = a_row.try_get("status").map_err(|_| DeliveryError::Database)?;
+        let assigned_driver: Option<Uuid> = a_row.try_get("driver_id").ok().flatten();
+        if status != "OUT_FOR_DELIVERY" || assigned_driver != Some(driver_id) {
+            return Err(DeliveryError::Conflict("لا يمكن إتمام هذا الطلب في حالته الحالية."));
+        }
+
+        let subtotal: i64 = a_row.try_get("order_subtotal_minor").map_err(|_| DeliveryError::Database)?;
+        let fee: i64 = a_row.try_get("delivery_fee_minor").map_err(|_| DeliveryError::Database)?;
+        let customer_id: Option<Uuid> = a_row.try_get("customer_id").ok().flatten();
+        let customer_phone: Option<String> = a_row.try_get("customer_phone").ok().flatten();
+        let sm_raw: String = a_row.try_get("default_settlement_mode").unwrap_or_else(|_| "GROSS_COD".to_string());
+        let settlement_mode = if sm_raw == "NET_AFTER_COMMISSION" {
+            CustodySettlementMode::NetAfterCommission
+        } else {
+            CustodySettlementMode::GrossCod
+        };
+
+        sqlx::query(
+            "UPDATE delivery_assignments \
+             SET status = 'DELIVERED', delivered_at = NOW(), loyalty_idempotency_key = $1, \
+                 delivery_completion_note = $2, version = version + 1, updated_at = NOW() \
+             WHERE tenant_id = $3 AND id = $4",
+        )
+        .bind(loyalty_idem)
+        .bind(completion_note.map(str::trim))
+        .bind(tenant_id.as_uuid())
+        .bind(assignment_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+
+        let custody = Self::create_custody_item_in_tx(&mut tx, tenant_id, assignment_id, settlement_mode).await?;
+
+        if let Some(ref ledger) = self.ledger {
+            let payload = serde_json::json!({
+                "action": "DELIVERED",
+                "assignment_id": assignment_id.to_string(),
+                "order_id": order_id.to_string(),
+                "driver_id": driver_id.to_string(),
+                "custody_item_id": custody.id.to_string(),
+            })
+            .to_string();
+            ledger
+                .append_in_tx(&mut tx, tenant_id, "DELIVERY", assignment_id, &payload, now.timestamp_millis())
+                .await
+                .map_err(|_| DeliveryError::Database)?;
+        }
+
+        tx.commit().await.map_err(|_| DeliveryError::Database)?;
+
+        // إطلاق حدث الولاء بعد نجاح COMMIT فقط (ولا يتراجع التسليم عند تعذر الولاء مؤقتاً)
+        let mut loyalty_emitted = false;
+        if let Some(ref consumer) = self.loyalty_consumer {
+            let ev = OrderDeliveredLoyaltyEvent {
+                event_id: Uuid::new_v4(),
+                idempotency_key: loyalty_idem,
+                tenant_id: tenant_id.as_uuid(),
+                customer_id,
+                customer_phone,
+                order_id,
+                order_subtotal_minor: subtotal,
+                delivery_fee_minor: fee,
+                currency_minor_factor: 100,
+                occurred_at_epoch_ms: now.timestamp_millis(),
+            };
+            match consumer.handle_order_delivered(ev).await {
+                Ok(_) => {
+                    loyalty_emitted = true;
+                    if let Ok(mut mark_tx) = db::begin_tenant_tx(&self.pool, tenant_id).await {
+                        let _ = sqlx::query(
+                            "UPDATE delivery_assignments SET loyalty_emitted_at = NOW() WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(tenant_id.as_uuid())
+                        .bind(assignment_id)
+                        .execute(&mut *mark_tx)
+                        .await;
+                        let _ = mark_tx.commit().await;
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(order_id = %order_id, "loyalty event emission deferred for retry");
+                }
+            }
+        }
+
+        Ok(DeliveryCompletionDto {
+            assignment_id,
+            order_id,
+            status: "DELIVERED".to_string(),
+            custody_item_id: custody.id,
+            loyalty_emitted,
         })
     }
 }

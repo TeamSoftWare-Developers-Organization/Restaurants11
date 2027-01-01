@@ -2,6 +2,7 @@ use std::env;
 use std::fmt;
 use std::net::SocketAddr;
 
+use crate::delivery::qr::DeliveryQrConfig;
 use crate::grpc::GrpcConfig;
 use crate::openbao::OpenBaoConfig;
 
@@ -18,6 +19,7 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub openbao: Option<OpenBaoConfig>,
     pub grpc: Option<GrpcConfig>,
+    pub delivery_qr: Option<DeliveryQrConfig>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -39,6 +41,7 @@ impl fmt::Debug for AppConfig {
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("openbao", &self.openbao)
             .field("grpc", &self.grpc)
+            .field("delivery_qr", &self.delivery_qr)
             .finish()
     }
 }
@@ -108,6 +111,7 @@ impl AppConfig {
 
         let openbao = OpenBaoConfig::from_env(&run_env)?;
         let grpc = GrpcConfig::from_env(&run_env)?;
+        let delivery_qr = DeliveryQrConfig::from_env(&run_env)?;
 
         Ok(Self {
             run_env,
@@ -121,6 +125,7 @@ impl AppConfig {
             cors_allowed_origins,
             openbao,
             grpc,
+            delivery_qr,
         })
     }
 }
@@ -149,6 +154,7 @@ mod tests {
                 audit_transit_key: "restoerp-audit".to_string(),
             }),
             grpc: None,
+            delivery_qr: None,
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("supersecret"));

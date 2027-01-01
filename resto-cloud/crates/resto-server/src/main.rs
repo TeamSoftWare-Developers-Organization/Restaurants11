@@ -92,13 +92,20 @@ async fn main() {
             ledger.clone(),
         ))
     });
+    let qr_signer = config
+        .delivery_qr
+        .clone()
+        .map(|c| Arc::new(resto_server::delivery::qr::DeliveryQrSigner::new(c)));
     let delivery = pool.as_ref().map(|p| {
-        Arc::new(resto_server::delivery::DeliveryService::new(
+        let mut svc = resto_server::delivery::DeliveryService::new(
             p.clone(),
             None,
             ledger.clone(),
             None,
-        ))
+        );
+        svc.qr_signer = qr_signer;
+        svc.loyalty_consumer = loyalty.clone().map(|l| l as Arc<dyn resto_server::loyalty::LoyaltyEventConsumer>);
+        Arc::new(svc)
     });
     let mut state = AppState::new(pool, config, openbao);
     state.ledger = ledger;

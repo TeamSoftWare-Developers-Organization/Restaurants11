@@ -211,6 +211,7 @@ mod tests {
                 cors_allowed_origins: vec![],
                 openbao: None,
                 grpc: None,
+                delivery_qr: None,
             },
             None,
         )
@@ -448,12 +449,14 @@ mod tests {
             r#"{ loyaltyTransactions(accountId: "00000000-0000-0000-0000-000000000001") { id } }"#,
             r#"mutation { releaseDeliveryLock(orderId: "00000000-0000-0000-0000-000000000001", reason: "x") }"#,
             r#"mutation { settleDriverCustody(driverId: "00000000-0000-0000-0000-000000000001", custodyItemIds: ["00000000-0000-0000-0000-000000000002"], actualCashReceived: "10.00", settlementMode: "GROSS_COD", treasuryReceiptNo: "RCP-1") { id } }"#,
+            r#"mutation { issueDeliveryPickupQr(orderId: "00000000-0000-0000-0000-000000000001") { qrToken } }"#,
+            r#"mutation { rotateDeliveryPickupQr(orderId: "00000000-0000-0000-0000-000000000001", reason: "lost") { qrToken } }"#,
         ] {
             let resp = schema.execute(GqlRequest::new(q).data(driver.clone())).await;
             assert!(!resp.errors.is_empty(), "driver must be denied on {q}");
         }
 
-        // 4) CASHIER ممنوع من claimDeliveryOrder وupsertLoyaltyProgram
+        // 4) CASHIER ممنوع من claimDeliveryOrder وupsertLoyaltyProgram وscan/complete delivery
         let cashier = AuthenticatedUser {
             user_id: Uuid::new_v4(),
             tenant_id: TenantId::new_v4(),
@@ -463,6 +466,8 @@ mod tests {
         };
         for q in [
             r#"mutation { claimDeliveryOrder(orderId: "00000000-0000-0000-0000-000000000001") { orderId } }"#,
+            r#"mutation { scanDeliveryPickupQr(orderId: "00000000-0000-0000-0000-000000000001", qrToken: "RQR1.x") { orderId } }"#,
+            r#"mutation { completeDeliveryOrder(orderId: "00000000-0000-0000-0000-000000000001") { status } }"#,
             r#"mutation { upsertLoyaltyProgram(isActive: true, pointsPerCurrencyUnit: 1, pointRedemptionValueMinor: 10, earnOnDeliveryFee: false, minRedeemPoints: 100, maxRedeemPercent: 50, maxPointsPerOrder: 10000, maxManualAdjustmentAbs: 5000, silverThreshold: 500, goldThreshold: 2000, platinumThreshold: 5000) { isActive } }"#,
         ] {
             let resp = schema.execute(GqlRequest::new(q).data(cashier.clone())).await;

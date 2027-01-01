@@ -653,6 +653,7 @@ mod tests {
                 cors_allowed_origins: vec![],
                 openbao: None,
                 grpc: None,
+                delivery_qr: None,
             },
             None,
         )
