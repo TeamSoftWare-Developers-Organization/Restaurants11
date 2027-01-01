@@ -99,3 +99,8 @@ resto-mobile/**/google-services.json
 resto-mobile/**/GoogleService-Info.plist
 resto-mobile/**/android/local.properties
 resto-mobile/**/GeneratedPluginRegistrant.java
+resto-mobile/release_artifacts/
+resto-mobile/**/symbols/
+*.jks
+*.keystore
+key.properties

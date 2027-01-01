@@ -37,3 +37,10 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+
+      - name: Analyze & test staff_app
+        working-directory: resto-mobile/apps/staff_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test

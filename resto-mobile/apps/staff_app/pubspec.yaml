@@ -1,0 +1,24 @@
+name: resto_staff_app
+description: RestoERP Manager & Waiter Flutter app (Arabic RTL) hardened with SSL pinning, freeRASP policy guard, FLAG_SECURE, and strict GraphQL contract parity.
+version: 0.1.0+1
+publish_to: none
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  resto_core_client:
+    path: ../../packages/resto_core_client
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

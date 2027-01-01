@@ -29,14 +29,14 @@ void main() {
       expect(res.keyVersion, 1);
     });
 
-    test('rejects random barcode, wrong part count, and expired token', () {
+    test('accepts structurally valid token with warning when device clock is ahead', () {
       expect(Rqr1ParseResult.validate('1234567890123').isValid, isFalse);
       expect(Rqr1ParseResult.validate('RQR1.$validUuid.1.2000000000').isValid, isFalse);
-      final expired = 'RQR1.$validUuid.1.1600000000.$validSig';
-      expect(
-        Rqr1ParseResult.validate(expired, nowEpochSeconds: 1700000000).isValid,
-        isFalse,
-      );
+      final expiredLocally = 'RQR1.$validUuid.1.1600000000.$validSig';
+      final res = Rqr1ParseResult.validate(expiredLocally, nowEpochSeconds: 1700000000);
+      expect(res.isValid, isTrue);
+      expect(res.isLikelyExpiredLocally, isTrue);
+      expect(res.warningMessage, isNotNull);
     });
 
     test('debouncer suppresses repeated frames within cooldown', () {

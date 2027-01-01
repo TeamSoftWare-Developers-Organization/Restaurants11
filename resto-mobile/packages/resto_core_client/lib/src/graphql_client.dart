@@ -7,12 +7,14 @@ import 'package:http/http.dart' as http;
 import 'config.dart';
 import 'errors.dart';
 import 'logger.dart';
+import 'ssl_pinning.dart';
 import 'token_store.dart';
 
 typedef SessionExpiredCallback = void Function();
 
 /// عميل GraphQL مشترك مع:
 /// - حقن `Authorization: Bearer <accessToken>`
+/// - دعم SSL Pinning عند تمرير `sslPinningConfig` (دون إفساد تمرير `httpClient` وهمي في الاختبارات)
 /// - تدوير `refreshToken` بنمط Single-Flight عند انتهاء الجلسة
 /// - تحويل أخطاء HTTP/GraphQL إلى `RestoApiException`
 /// - تسجيل آمن خالٍ من التوكنات وبيانات الزبائن.
@@ -21,9 +23,16 @@ class RestoGraphqlClient {
     required this.config,
     required this.tokenStore,
     http.Client? httpClient,
+    SslPinningConfig? sslPinningConfig,
     SanitizedLogger? logger,
     this.onSessionExpired,
-  }) : _http = httpClient ?? http.Client(),
+  }) : _http = httpClient ??
+           (sslPinningConfig != null
+               ? createPinnedHttpClient(
+                   sslPinningConfig,
+                   timeout: config.requestTimeout,
+                 )
+               : http.Client()),
        _logger = logger ?? const SanitizedLogger() {
     config.validate();
   }

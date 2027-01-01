@@ -1,11 +1,14 @@
-/// تحقق محلي من بنية رمز استلام الطلب `RQR1.*` قبل الإرسال للخادم،
+/// تحقق محلي من بنية ومحارف رمز استلام الطلب `RQR1.*` فقط قبل الإرسال للخادم،
 /// لحماية محاولات القفل الخمس على الخادم عند مسح باركود عشوائي.
+/// القرار النهائي لانتهاء الصلاحية يبقى على الخادم دائماً تفادياً لاختلاف ساعة الهاتف.
 class Rqr1ParseResult {
   const Rqr1ParseResult._({
     required this.isValid,
     this.assignmentId,
     this.keyVersion,
     this.expiresAtEpochSeconds,
+    this.isLikelyExpiredLocally = false,
+    this.warningMessage,
     this.errorMessage,
   });
 
@@ -13,6 +16,8 @@ class Rqr1ParseResult {
   final String? assignmentId;
   final int? keyVersion;
   final int? expiresAtEpochSeconds;
+  final bool isLikelyExpiredLocally;
+  final String? warningMessage;
   final String? errorMessage;
 
   static final RegExp _uuidRe = RegExp(
@@ -58,23 +63,25 @@ class Rqr1ParseResult {
         errorMessage: 'تاريخ انتهاء الرمز غير صالح.',
       );
     }
-    if (nowEpochSeconds != null && expiresAt < nowEpochSeconds) {
-      return const Rqr1ParseResult._(
-        isValid: false,
-        errorMessage: 'انتهت صلاحية رمز الاستلام. اطلب من الكاشير إعادة تدويره.',
-      );
-    }
     if (!_b64UrlRe.hasMatch(sig)) {
       return const Rqr1ParseResult._(
         isValid: false,
         errorMessage: 'توقيع رمز الاستلام غير صالح.',
       );
     }
+
+    // تحذير غير مانع فقط إذا بدت ساعة الهاتف متجاوزة لتاريخ انتهاء الرمز.
+    final likelyExpired =
+        nowEpochSeconds != null && expiresAt < nowEpochSeconds;
     return Rqr1ParseResult._(
       isValid: true,
       assignmentId: assignmentId,
       keyVersion: keyVersion,
       expiresAtEpochSeconds: expiresAt,
+      isLikelyExpiredLocally: likelyExpired,
+      warningMessage: likelyExpired
+          ? 'قد يكون الرمز منتهياً حسب ساعة الجهاز — سيتم التحقق النهائي من الخادم.'
+          : null,
     );
   }
 }
