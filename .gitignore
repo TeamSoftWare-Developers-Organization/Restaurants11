@@ -62,6 +62,9 @@ openbao_data/
 *openbao-init*
 *.pem
 *.key
+*.ots
+resto-services/target/
+resto-services/**/target/
 
 # IDEs
 .idea/

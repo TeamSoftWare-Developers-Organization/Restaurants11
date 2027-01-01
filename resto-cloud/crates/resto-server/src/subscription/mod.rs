@@ -292,7 +292,7 @@ impl SubscriptionService {
              FROM superdev_list_subscription_payments($1, $2, $3)",
         )
         .bind(status.unwrap_or(""))
-        .bind(limit.clamp(1, 200))
+        .bind(limit.clamp(1, 100))
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await

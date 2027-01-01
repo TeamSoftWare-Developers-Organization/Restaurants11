@@ -1,0 +1,36 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8090}
+
+spring:
+  application:
+    name: resto-services
+  batch:
+    job:
+      enabled: ${BATCH_SCHEDULER_ENABLED:false}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+
+resto:
+  jwt:
+    secret: ${JWT_SECRET:}
+  batch:
+    scheduler-enabled: ${BATCH_SCHEDULER_ENABLED:false}
+  ots:
+    bin: ${OTS_BIN:ots}
+  r2:
+    ots-bucket: ${R2_OTS_BUCKET:restoerp-ots-proofs}
+  ai:
+    provider: ${AI_PROVIDER:ollama}
+    ollama-base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+    openai-api-key: ${OPENAI_API_KEY:}
+    gemini-api-key: ${GEMINI_API_KEY:}

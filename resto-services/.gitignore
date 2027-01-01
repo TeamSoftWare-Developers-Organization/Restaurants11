@@ -1,0 +1,11 @@
+target/
+build/
+.gradle/
+.bsp/
+.bloop/
+.metals/
+.env
+.env.*
+!.env.example
+*.ots
+*.log
