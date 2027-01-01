@@ -10,6 +10,15 @@ path "transit/keys/restoerp-license" {
   capabilities = ["read"]
 }
 
+# مفتاح توقيع السجل التشفيري وجذور Merkle (منفصل تماماً عن مفتاح التراخيص)
+path "transit/sign/restoerp-audit" {
+  capabilities = ["update"]
+}
+
+path "transit/keys/restoerp-audit" {
+  capabilities = ["read"]
+}
+
 # قراءة الأسرار الثابتة للتطبيق (SECRET_KEY / SUPERDEV_MASTER_PASSCODE / دور الهجرات)
 path "secret/data/restoerp/cloud/*" {
   capabilities = ["read"]

@@ -146,6 +146,7 @@ mod tests {
                 role_id: "secret-role".to_string(),
                 secret_id: "secret-id".to_string(),
                 transit_key: "restoerp-license".to_string(),
+                audit_transit_key: "restoerp-audit".to_string(),
             }),
             grpc: None,
         };

@@ -68,7 +68,15 @@ async fn main() {
 
     let bind_addr = config.bind_addr;
     let grpc_cfg = config.grpc.clone();
-    let state = AppState::new(pool, config, openbao);
+    let ledger = match (&pool, &openbao) {
+        (Some(p), Some(bao)) => Some(Arc::new(resto_server::ledger::AuditLedgerService::new(
+            p.clone(),
+            Arc::new(resto_server::ledger::OpenBaoAuditSigner::new(bao.clone())),
+        ))),
+        _ => None,
+    };
+    let mut state = AppState::new(pool, config, openbao);
+    state.ledger = ledger;
     let app = build_router(state.clone());
 
     let listener = match TcpListener::bind(bind_addr).await {

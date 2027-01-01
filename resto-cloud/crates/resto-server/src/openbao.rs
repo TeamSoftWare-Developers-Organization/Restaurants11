@@ -15,6 +15,7 @@ pub struct OpenBaoConfig {
     pub role_id: String,
     pub secret_id: String,
     pub transit_key: String,
+    pub audit_transit_key: String,
 }
 
 impl fmt::Debug for OpenBaoConfig {
@@ -24,6 +25,7 @@ impl fmt::Debug for OpenBaoConfig {
             .field("role_id", &"[REDACTED]")
             .field("secret_id", &"[REDACTED]")
             .field("transit_key", &self.transit_key)
+            .field("audit_transit_key", &self.audit_transit_key)
             .finish()
     }
 }
@@ -60,11 +62,18 @@ impl OpenBaoConfig {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "restoerp-license".to_string());
 
+        let audit_transit_key = env::var("BAO_AUDIT_TRANSIT_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "restoerp-audit".to_string());
+
         Ok(Some(Self {
             addr,
             role_id,
             secret_id,
             transit_key,
+            audit_transit_key,
         }))
     }
 }
@@ -101,7 +110,7 @@ pub struct OpenBaoClient {
 impl OpenBaoClient {
     pub fn new(config: OpenBaoConfig) -> Result<Self, OpenBaoError> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(3))
             .build()
             .map_err(|_| OpenBaoError("failed to initialize OpenBao HTTP client"))?;
         Ok(Self {
@@ -167,9 +176,12 @@ impl OpenBaoClient {
         Ok(token)
     }
 
-    async fn fetch_public_keys_once(&self) -> Result<(String, BTreeMap<u64, String>), OpenBaoError> {
+    async fn fetch_public_keys_for_once(
+        &self,
+        key_name: &str,
+    ) -> Result<(String, BTreeMap<u64, String>), OpenBaoError> {
         let token = self.get_token().await?;
-        let url = format!("{}/v1/transit/keys/{}", self.config.addr, self.config.transit_key);
+        let url = format!("{}/v1/transit/keys/{}", self.config.addr, key_name);
         let resp = self
             .http
             .get(url)
@@ -221,24 +233,106 @@ impl OpenBaoClient {
         Ok((latest_key, version_map))
     }
 
-    /// قراءة خريطة جميع إصدارات المفاتيح العامة لدعم التحقق بعد تدوير المفتاح (`v1` -> `v2`).
-    pub async fn fetch_public_keys_map(&self) -> Result<BTreeMap<u64, String>, OpenBaoError> {
-        match self.fetch_public_keys_once().await {
+    /// قراءة خريطة جميع إصدارات المفتاح العام لمفتاح محدد (`restoerp-license` أو `restoerp-audit`).
+    pub async fn fetch_public_keys_map_for(
+        &self,
+        key_name: &str,
+    ) -> Result<BTreeMap<u64, String>, OpenBaoError> {
+        match self.fetch_public_keys_for_once(key_name).await {
             Ok((_, map)) => Ok(map),
             Err(OpenBaoError("auth_expired")) => {
-                self.fetch_public_keys_once().await.map(|(_, map)| map)
+                self.fetch_public_keys_for_once(key_name).await.map(|(_, map)| map)
             }
             Err(err) => Err(err),
         }
     }
 
+    pub fn audit_transit_key(&self) -> &str {
+        &self.config.audit_transit_key
+    }
+
+    async fn sign_bytes_once(
+        &self,
+        key_name: &str,
+        raw_bytes: &[u8],
+    ) -> Result<(i32, String), OpenBaoError> {
+        let token = self.get_token().await?;
+        let url = format!("{}/v1/transit/sign/{}", self.config.addr, key_name);
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Vault-Token", token)
+            .json(&json!({
+                "input": STANDARD.encode(raw_bytes),
+                "prehashed": false,
+            }))
+            .send()
+            .await
+            .map_err(|_| OpenBaoError("OpenBao sign request failed"))?;
+
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            self.clear_token().await;
+            return Err(OpenBaoError("auth_expired"));
+        }
+        if !resp.status().is_success() {
+            return Err(OpenBaoError("OpenBao sign request rejected"));
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| OpenBaoError("OpenBao sign response invalid"))?;
+        let vault_sig = body
+            .pointer("/data/signature")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .ok_or(OpenBaoError("OpenBao signature field missing"))?;
+
+        let rest = vault_sig
+            .strip_prefix("vault:v")
+            .ok_or(OpenBaoError("OpenBao signature prefix invalid"))?;
+        let (ver_str, sig_b64) = rest
+            .split_once(':')
+            .ok_or(OpenBaoError("OpenBao signature delimiter missing"))?;
+        let key_version: i32 = ver_str
+            .parse()
+            .map_err(|_| OpenBaoError("OpenBao signature key version invalid"))?;
+        let sig_bytes = STANDARD
+            .decode(sig_b64.trim())
+            .map_err(|_| OpenBaoError("OpenBao signature base64 invalid"))?;
+        if sig_bytes.len() != 64 {
+            return Err(OpenBaoError("OpenBao Ed25519 signature must be 64 bytes"));
+        }
+
+        Ok((key_version, URL_SAFE_NO_PAD.encode(&sig_bytes)))
+    }
+
+    /// توقيع بايتات خام باستخدام مفتاح Transit محدد وإرجاع `(key_version, sig_64_bytes_b64url_nopad)`.
+    pub async fn sign_bytes_with_key(
+        &self,
+        key_name: &str,
+        raw_bytes: &[u8],
+    ) -> Result<(i32, String), OpenBaoError> {
+        match self.sign_bytes_once(key_name, raw_bytes).await {
+            Ok(pair) => Ok(pair),
+            Err(OpenBaoError("auth_expired")) => self.sign_bytes_once(key_name, raw_bytes).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// قراءة خريطة جميع إصدارات المفاتيح العامة لدعم التحقق بعد تدوير المفتاح (`v1` -> `v2`).
+    pub async fn fetch_public_keys_map(&self) -> Result<BTreeMap<u64, String>, OpenBaoError> {
+        self.fetch_public_keys_map_for(&self.config.transit_key).await
+    }
+
     /// قراءة المفتاح العام Ed25519 لآخر إصدار (`latest_version`) مع إعادة تسجيل دخول واحدة عند 401/403.
     pub async fn fetch_public_key_b64(&self) -> Result<String, OpenBaoError> {
-        match self.fetch_public_keys_once().await {
+        match self.fetch_public_keys_for_once(&self.config.transit_key).await {
             Ok((latest, _)) => Ok(latest),
-            Err(OpenBaoError("auth_expired")) => {
-                self.fetch_public_keys_once().await.map(|(latest, _)| latest)
-            }
+            Err(OpenBaoError("auth_expired")) => self
+                .fetch_public_keys_for_once(&self.config.transit_key)
+                .await
+                .map(|(latest, _)| latest),
             Err(err) => Err(err),
         }
     }
@@ -405,6 +499,7 @@ mod tests {
             role_id: "role-1".to_string(),
             secret_id: "secret-1".to_string(),
             transit_key: "restoerp-license".to_string(),
+            audit_transit_key: "restoerp-audit".to_string(),
         })
         .unwrap();
 
@@ -428,5 +523,18 @@ mod tests {
 
         let verified = parse_and_verify_rs2_token(&token, &fetched_pub).expect("verify rs2");
         assert_eq!(verified, payload);
+
+        // توقيع بمفتاح التدقيق وإرجاع (key_version=2, sig_b64url_nopad)
+        let (ver, sig_b64url) = client
+            .sign_bytes_with_key("restoerp-license", b"RESTOERP_AUDIT_V1:test")
+            .await
+            .expect("sign_bytes_with_key");
+        assert_eq!(ver, 2);
+        assert!(resto_core::ledger::verify_ed25519_raw_signature(
+            b"RESTOERP_AUDIT_V1:test",
+            &sig_b64url,
+            &fetched_pub
+        )
+        .is_ok());
     }
 }

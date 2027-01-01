@@ -18,6 +18,11 @@ if ! bao read "transit/keys/${KEY_NAME}" >/dev/null 2>&1; then
   bao write -f "transit/keys/${KEY_NAME}" type=ed25519
 fi
 
+AUDIT_KEY_NAME="${BAO_AUDIT_TRANSIT_KEY:-restoerp-audit}"
+if ! bao read "transit/keys/${AUDIT_KEY_NAME}" >/dev/null 2>&1; then
+  bao write -f "transit/keys/${AUDIT_KEY_NAME}" type=ed25519
+fi
+
 echo "[3/4] تفعيل KV v2 وتثبيت سياسة أقل الصلاحيات (resto-backend)..."
 if ! bao secrets list -format=json | grep -q '"secret/"'; then
   bao secrets enable -path=secret kv-v2

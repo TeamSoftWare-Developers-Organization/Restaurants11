@@ -35,7 +35,13 @@ TEST_DATABASE_URL="postgresql://resto_app_rw:PASS@127.0.0.1:5432/restoerp" \
 - **التكامل مع NGinx:**
   - **الموصى به (mTLS من الطرف إلى الطرف):** استخدم `stream { proxy_pass ...; }` (TLS Passthrough) في NGinx لتصل شهادة العميل الموقّعة من `step-ca` مباشرةً إلى Tonic.
   - **بديل داخلي خلف Headscale:** إنهاء TLS عند NGinx محصوراً بعناوين VPN الخاصة فقط مع توثيق الثقة المتبادلة.
-- **توليد شهادات اختبار محلية بـ OpenSSL:**
+## السجل التشفيري وMerkle Root (المهمة #14)
+- مفتاح توقيع التدقيق المستقل في OpenBao: `restoerp-audit` (`BAO_AUDIT_TRANSIT_KEY`) مع بادئتي فصل النطاق `RESTOERP_AUDIT_V1:` و`RESTOERP_MERKLE_V1:`.
+- الهجرة: `migrations/0004_audit_hash_chain.sql` (`tenant_chain_heads`, `audit_hash_chain`, `daily_merkle_roots` مع `FORCE RLS` و`REVOKE UPDATE, DELETE, TRUNCATE` صراحةً على `audit_hash_chain` لدور `resto_app_rw`).
+- إذا أُنشئ دور `resto_app_rw` بعد تطبيق الهجرات، أعد تشغيل كتل `GRANT/REVOKE` في الهجرات `0001`–`0004`.
+- **توافق Scala 3 (#17):** معادلة السلسلة وجذر Merkle (بادئة `0x00` للأوراق و`0x01` للعقد الداخلية) موثّقة ومختبرة بمتجهات ثابتة في `crates/resto-core/src/ledger.rs`.
+
+## توليد شهادات اختبار محلية بـ OpenSSL
   ```bash
   openssl req -x509 -newkey ed25519 -nodes -keyout ca.key -out ca.crt -subj "/CN=RestoDevCA" -days 365
   openssl req -newkey ed25519 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"

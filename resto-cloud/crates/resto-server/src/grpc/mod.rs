@@ -22,7 +22,8 @@ use proto::{
 };
 use resto_core::sync_hash::{verify_outbox_chain_item, GENESIS_HASH_HEX};
 use resto_core::TenantId;
-use sqlx::Row;
+use crate::ledger::AuditLedgerService;
+use sqlx::{Postgres, Row, Transaction};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
@@ -148,16 +149,62 @@ impl GrpcConfig {
     }
 }
 
-/// واجهة ربط السجل التشفيري (تُنفَّذ فعلياً في المهمة #14).
+/// واجهة ربط السجل التشفيري ذرياً داخل نفس معاملة مزامنة الفاتورة (`begin_tenant_tx`).
+#[tonic::async_trait]
 pub trait AuditChainSink: Send + Sync {
-    fn record_sync_event(&self, tenant_id: TenantId, device_id: &str, entry_hash: &str);
+    async fn append_offline_order_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        canonical_payload_json: &str,
+        entry_epoch_ms: i64,
+    ) -> Result<(), String>;
 }
 
 #[derive(Default)]
 pub struct NoopAuditChainSink;
 
+#[tonic::async_trait]
 impl AuditChainSink for NoopAuditChainSink {
-    fn record_sync_event(&self, _tenant_id: TenantId, _device_id: &str, _entry_hash: &str) {}
+    async fn append_offline_order_in_tx(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _tenant_id: TenantId,
+        _order_id: Uuid,
+        _canonical_payload_json: &str,
+        _entry_epoch_ms: i64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub struct LedgerAuditChainSink {
+    pub ledger: Arc<AuditLedgerService>,
+}
+
+#[tonic::async_trait]
+impl AuditChainSink for LedgerAuditChainSink {
+    async fn append_offline_order_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        canonical_payload_json: &str,
+        entry_epoch_ms: i64,
+    ) -> Result<(), String> {
+        self.ledger
+            .append_in_tx(
+                tx,
+                tenant_id,
+                "OFFLINE_ORDER",
+                order_id,
+                canonical_payload_json,
+                entry_epoch_ms,
+            )
+            .await
+            .map(|_| ())
+    }
 }
 
 /// قناة بث داخلية معزولة بـ `tenant_id` (جاهزة لاستقبال أحداث RabbitMQ لاحقاً في #16/#21).
@@ -364,12 +411,13 @@ impl OrderSyncService for OrderSyncSvc {
                     }
                 };
 
+            let order_row_id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO synced_offline_orders \
                  (id, tenant_id, device_id, idempotency_key, local_seq, invoice_number, payload_sha256, prev_hash, entry_hash, payload_json, total_amount) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric)",
             )
-            .bind(Uuid::new_v4())
+            .bind(order_row_id)
             .bind(user.tenant_id.as_uuid())
             .bind(&device_id)
             .bind(idem_uuid)
@@ -387,8 +435,17 @@ impl OrderSyncService for OrderSyncSvc {
             last_seq = item.local_seq;
             last_hash = item.entry_hash.trim().to_lowercase();
 
+            // إدراج سجل التدقيق التشفيري ذرياً داخل نفس معاملة الفاتورة
             self.audit_sink
-                .record_sync_event(user.tenant_id, &device_id, &last_hash);
+                .append_offline_order_in_tx(
+                    &mut tx,
+                    user.tenant_id,
+                    order_row_id,
+                    &item.canonical_payload_json,
+                    item.created_at_epoch_ms,
+                )
+                .await
+                .map_err(|_| Status::internal("failed to append cryptographic audit entry"))?;
 
             results.push(OfflineOrderSyncResult {
                 idempotency_key: item.idempotency_key,
@@ -535,9 +592,13 @@ pub async fn serve_grpc(
             .map_err(|_| "فشل تطبيق إعدادات mTLS على خادم gRPC.".to_string())?;
     }
 
+    let audit_sink: Arc<dyn AuditChainSink> = match state.ledger.clone() {
+        Some(ledger) => Arc::new(LedgerAuditChainSink { ledger }),
+        None => Arc::new(NoopAuditChainSink),
+    };
     let order_svc = OrderSyncServiceServer::new(OrderSyncSvc {
         state: state.clone(),
-        audit_sink: Arc::new(NoopAuditChainSink),
+        audit_sink,
     })
     .max_decoding_message_size(cfg.max_decoding_bytes);
 

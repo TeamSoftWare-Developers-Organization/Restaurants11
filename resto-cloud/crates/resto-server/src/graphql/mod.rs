@@ -48,6 +48,28 @@ pub struct VerifiedLicenseOut {
     pub jti: Option<String>,
 }
 
+#[derive(SimpleObject)]
+pub struct ChainVerificationOut {
+    pub valid: bool,
+    pub checked_count: i32,
+    pub broken_at_seq: Option<i64>,
+    pub reason: Option<String>,
+}
+
+#[derive(SimpleObject)]
+pub struct DailyMerkleRootOut {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub anchor_date: String,
+    pub first_seq_no: i64,
+    pub last_seq_no: i64,
+    pub entry_count: i32,
+    pub merkle_root: String,
+    pub signing_key_version: i32,
+    pub signature_b64: String,
+    pub ots_status: String,
+}
+
 #[derive(InputObject)]
 pub struct IssueLicenseInput {
     pub machine_id: String,
@@ -151,6 +173,69 @@ impl QueryRoot {
             tier: payload.tier,
             jti: payload.jti,
         })
+    }
+
+    async fn verify_audit_chain(
+        &self,
+        ctx: &Context<'_>,
+        from_seq: i64,
+        to_seq: i64,
+    ) -> GqlResult<ChainVerificationOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للإدارة فقط."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة السجل التشفيري غير مهيأة."))?;
+
+        let report = ledger
+            .verify_tenant_chain(user.tenant_id, from_seq, to_seq)
+            .await
+            .map_err(|_| GqlError::new("تعذر التحقق من سلسلة التدقيق."))?;
+
+        Ok(ChainVerificationOut {
+            valid: report.valid,
+            checked_count: report.checked_count as i32,
+            broken_at_seq: report.broken_at_seq,
+            reason: report.reason,
+        })
+    }
+
+    async fn daily_merkle_root(
+        &self,
+        ctx: &Context<'_>,
+        anchor_date: String,
+    ) -> GqlResult<Option<DailyMerkleRootOut>> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للإدارة فقط."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة السجل التشفيري غير مهيأة."))?;
+
+        let rec = ledger
+            .get_daily_merkle_root(user.tenant_id, &anchor_date)
+            .await
+            .map_err(|_| GqlError::new("تعذر قراءة جذر Merkle اليومي."))?;
+
+        Ok(rec.map(|r| DailyMerkleRootOut {
+            id: r.id,
+            tenant_id: r.tenant_id,
+            anchor_date: r.anchor_date,
+            first_seq_no: r.first_seq_no,
+            last_seq_no: r.last_seq_no,
+            entry_count: r.entry_count,
+            merkle_root: r.merkle_root,
+            signing_key_version: r.signing_key_version,
+            signature_b64: r.signature_b64,
+            ots_status: r.ots_status,
+        }))
     }
 }
 
@@ -366,6 +451,40 @@ impl MutationRoot {
         bao.sign_license_payload(&canon)
             .await
             .map_err(|_| GqlError::new("تعذر توقيع الترخيص عبر OpenBao Transit."))
+    }
+
+    async fn compute_daily_merkle_root(
+        &self,
+        ctx: &Context<'_>,
+        anchor_date: String,
+    ) -> GqlResult<DailyMerkleRootOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للإدارة فقط."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة السجل التشفيري غير مهيأة."))?;
+
+        let r = ledger
+            .compute_and_store_daily_merkle_root(user.tenant_id, &anchor_date)
+            .await
+            .map_err(|_| GqlError::new("تعذر حساب وتخزين جذر Merkle اليومي."))?;
+
+        Ok(DailyMerkleRootOut {
+            id: r.id,
+            tenant_id: r.tenant_id,
+            anchor_date: r.anchor_date,
+            first_seq_no: r.first_seq_no,
+            last_seq_no: r.last_seq_no,
+            entry_count: r.entry_count,
+            merkle_root: r.merkle_root,
+            signing_key_version: r.signing_key_version,
+            signature_b64: r.signature_b64,
+            ots_status: r.ots_status,
+        })
     }
 }
 

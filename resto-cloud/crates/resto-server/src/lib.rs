@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 pub mod graphql;
 pub mod grpc;
+pub mod ledger;
 pub mod openbao;
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::auth::{verify_token, InMemoryRevocationStore, TokenRevocationStore, T
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::graphql::{build_schema, AppSchema};
+use crate::ledger::AuditLedgerService;
 use crate::openbao::OpenBaoClient;
 
 const MAX_GRAPHQL_BODY_BYTES: usize = 512 * 1024; // 512 KB
@@ -38,6 +40,7 @@ pub struct AppState {
     pub config: AppConfig,
     pub revocation: Arc<dyn TokenRevocationStore>,
     pub openbao: Option<Arc<OpenBaoClient>>,
+    pub ledger: Option<Arc<AuditLedgerService>>,
 }
 
 impl AppState {
@@ -51,6 +54,7 @@ impl AppState {
             config,
             revocation: Arc::new(InMemoryRevocationStore::default()),
             openbao,
+            ledger: None,
         }
     }
 }
@@ -241,8 +245,11 @@ mod tests {
         for q in [
             "{ me { userId } }",
             "{ tenantSettings { currency } }",
+            r#"{ verifyAuditChain(fromSeq: 1, toSeq: 10) { valid } }"#,
+            r#"{ dailyMerkleRoot(anchorDate: "2027-01-01") { merkleRoot } }"#,
             r#"mutation { updateTenantSettings(currency: "USD", timezone: "UTC") { currency } }"#,
             r#"mutation { superdevIssueLicense(input: { machineId: "M1", tenantId: "T1" }) }"#,
+            r#"mutation { computeDailyMerkleRoot(anchorDate: "2027-01-01") { merkleRoot } }"#,
         ] {
             let resp = schema.execute(q).await;
             assert!(!resp.errors.is_empty(), "expected auth error for {q}");
@@ -317,6 +324,7 @@ mod tests {
                 role_id: "r".to_string(),
                 secret_id: "s".to_string(),
                 transit_key: "restoerp-license".to_string(),
+                audit_transit_key: "restoerp-audit".to_string(),
             })
             .unwrap(),
         );
