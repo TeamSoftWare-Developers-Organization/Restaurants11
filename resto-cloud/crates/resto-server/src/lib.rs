@@ -5,6 +5,7 @@ pub mod error;
 pub mod graphql;
 pub mod grpc;
 pub mod ledger;
+pub mod loyalty;
 pub mod openbao;
 pub mod subscription;
 
@@ -29,6 +30,7 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::graphql::{build_schema, AppSchema};
 use crate::ledger::AuditLedgerService;
+use crate::loyalty::LoyaltyService;
 use crate::openbao::OpenBaoClient;
 use crate::subscription::{SubscriptionService, SubscriptionWriteGuard};
 
@@ -45,6 +47,7 @@ pub struct AppState {
     pub ledger: Option<Arc<AuditLedgerService>>,
     pub subscriptions: Option<Arc<SubscriptionService>>,
     pub write_guard: Option<Arc<dyn SubscriptionWriteGuard>>,
+    pub loyalty: Option<Arc<LoyaltyService>>,
 }
 
 impl AppState {
@@ -61,6 +64,7 @@ impl AppState {
             ledger: None,
             subscriptions: None,
             write_guard: None,
+            loyalty: None,
         }
     }
 }
@@ -421,9 +425,26 @@ mod tests {
             r#"mutation { superdevApprovePayment(paymentId: "00000000-0000-0000-0000-000000000001") }"#,
             r#"mutation { superdevRejectPayment(paymentId: "00000000-0000-0000-0000-000000000001", note: "x") }"#,
             r#"mutation { superdevSweepSubscriptions }"#,
+            r#"mutation { superdevProcessOrderDeliveredLoyalty(input: { eventId: "00000000-0000-0000-0000-000000000001", idempotencyKey: "00000000-0000-0000-0000-000000000002", tenantId: "00000000-0000-0000-0000-000000000003", orderId: "00000000-0000-0000-0000-000000000004", orderSubtotalMinor: 1000, deliveryFeeMinor: 0, currencyMinorFactor: 100, occurredAtEpochMs: 1735747200000 }) }"#,
         ] {
             let resp = schema.execute(GqlRequest::new(q).data(manager.clone())).await;
             assert!(!resp.errors.is_empty(), "manager must be denied on {q}");
+        }
+
+        // 3) DRIVER ممنوع من قراءة أرصدة وهواتف العملاء في الولاء
+        let driver = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            tenant_id: TenantId::new_v4(),
+            role: "DRIVER".to_string(),
+            is_superdev: false,
+            jti: Uuid::new_v4(),
+        };
+        for q in [
+            r#"{ customerLoyaltyAccount(phone: "0911234567") { id } }"#,
+            r#"{ loyaltyTransactions(accountId: "00000000-0000-0000-0000-000000000001") { id } }"#,
+        ] {
+            let resp = schema.execute(GqlRequest::new(q).data(driver.clone())).await;
+            assert!(!resp.errors.is_empty(), "driver must be denied on {q}");
         }
     }
 }

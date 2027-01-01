@@ -48,6 +48,25 @@ TEST_DATABASE_URL="postgresql://resto_app_rw:PASS@127.0.0.1:5432/restoerp" \
 - دورة الحياة: `TRIAL ← ACTIVE ← GRACE_PERIOD ← SUSPENDED`، مع حارس الكتابة (`SubscriptionWriteGuard`) لمنع التعديلات عند `SUSPENDED` وإبقاء تسجيل الدخول وقراءة الاشتراك ورفع الحوالة ومسارات SuperDev متاحة للتجديد.
 - **سياسة `SyncOfflineOrders` أثناء `SUSPENDED`:** يُسمح بتفريغ الفواتير الأوفلاين المنشأة قبل `suspended_at` حتى لا تحدث فجوة محاسبية، بينما تُمنع الكتابة السحابية الجديدة.
 
+## نظام ولاء الزبائن (المهمة #18)
+- الهجرة: `migrations/0006_loyalty_schema.sql` (`loyalty_programs`, `customer_loyalty_accounts`, `loyalty_transactions` كدفتر Append-Only مع `REVOKE UPDATE, DELETE, TRUNCATE` و`FORCE RLS`).
+- عقد رسالة RabbitMQ المتوقعة (`order.delivered.loyalty` للمهمة #16):
+```json
+{
+  "event_id": "uuid",
+  "idempotency_key": "uuid",
+  "tenant_id": "uuid",
+  "customer_id": "uuid-or-null",
+  "customer_phone": "+218911234567",
+  "order_id": "uuid",
+  "order_subtotal_minor": 2550,
+  "delivery_fee_minor": 500,
+  "currency_minor_factor": 100,
+  "occurred_at_epoch_ms": 1735747200000
+}
+```
+- **الخصوصية:** لا تُسجَّل أرقام الهواتف أو أسماء الزبائن داخل `audit_hash_chain` (`LOYALTY`).
+
 ## توليد شهادات اختبار محلية بـ OpenSSL
   ```bash
   openssl req -x509 -newkey ed25519 -nodes -keyout ca.key -out ca.crt -subj "/CN=RestoDevCA" -days 365

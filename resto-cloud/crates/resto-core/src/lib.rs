@@ -1,5 +1,6 @@
 pub mod ledger;
 pub mod license;
+pub mod loyalty;
 pub mod subscription;
 pub mod sync_hash;
 

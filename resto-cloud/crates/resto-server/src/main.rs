@@ -86,10 +86,17 @@ async fn main() {
             p.clone(),
         )) as Arc<dyn resto_server::subscription::SubscriptionWriteGuard>
     });
+    let loyalty = pool.as_ref().map(|p| {
+        Arc::new(resto_server::loyalty::LoyaltyService::new(
+            p.clone(),
+            ledger.clone(),
+        ))
+    });
     let mut state = AppState::new(pool, config, openbao);
     state.ledger = ledger;
     state.subscriptions = subscriptions;
     state.write_guard = write_guard;
+    state.loyalty = loyalty;
     let app = build_router(state.clone());
 
     let listener = match TcpListener::bind(bind_addr).await {

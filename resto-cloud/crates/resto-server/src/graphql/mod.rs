@@ -107,6 +107,61 @@ pub struct SubscriptionPaymentOut {
     pub created_at: String,
 }
 
+#[derive(SimpleObject)]
+pub struct LoyaltyProgramOut {
+    pub tenant_id: Uuid,
+    pub is_active: bool,
+    pub points_per_currency_unit: i32,
+    pub point_redemption_value_minor: i64,
+    pub earn_on_delivery_fee: bool,
+    pub min_redeem_points: i64,
+    pub max_redeem_percent: i32,
+    pub max_points_per_order: i64,
+    pub max_manual_adjustment_abs: i64,
+    pub silver_threshold: i64,
+    pub gold_threshold: i64,
+    pub platinum_threshold: i64,
+}
+
+#[derive(SimpleObject)]
+pub struct LoyaltyAccountOut {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub customer_phone_normalized: String,
+    pub display_name: Option<String>,
+    pub points_balance: i64,
+    pub lifetime_points_earned: i64,
+    pub tier: String,
+    pub is_active: bool,
+}
+
+#[derive(SimpleObject)]
+pub struct LoyaltyTransactionOut {
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub order_id: Option<Uuid>,
+    pub tx_type: String,
+    pub points_delta: i64,
+    pub balance_after: i64,
+    pub idempotency_key: Uuid,
+    pub reason: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(InputObject)]
+pub struct OrderDeliveredLoyaltyInput {
+    pub event_id: Uuid,
+    pub idempotency_key: Uuid,
+    pub tenant_id: Uuid,
+    pub customer_id: Option<Uuid>,
+    pub customer_phone: Option<String>,
+    pub order_id: Uuid,
+    pub order_subtotal_minor: i64,
+    pub delivery_fee_minor: i64,
+    pub currency_minor_factor: i64,
+    pub occurred_at_epoch_ms: i64,
+}
+
 #[derive(InputObject)]
 pub struct IssueLicenseInput {
     pub machine_id: String,
@@ -385,6 +440,109 @@ impl QueryRoot {
                 transfer_reference: p.transfer_reference,
                 status: p.status,
                 created_at: p.created_at,
+            })
+            .collect())
+    }
+
+    async fn loyalty_program(&self, ctx: &Context<'_>) -> GqlResult<Option<LoyaltyProgramOut>> {
+        let user = require_user(ctx)?;
+        if user.role.eq_ignore_ascii_case("DRIVER") && !user.is_superdev {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let prog = svc
+            .get_program(user.tenant_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(prog.map(|p| LoyaltyProgramOut {
+            tenant_id: p.tenant_id,
+            is_active: p.is_active,
+            points_per_currency_unit: p.points_per_currency_unit,
+            point_redemption_value_minor: p.point_redemption_value_minor,
+            earn_on_delivery_fee: p.earn_on_delivery_fee,
+            min_redeem_points: p.min_redeem_points,
+            max_redeem_percent: p.max_redeem_percent,
+            max_points_per_order: p.max_points_per_order,
+            max_manual_adjustment_abs: p.max_manual_adjustment_abs,
+            silver_threshold: p.silver_threshold,
+            gold_threshold: p.gold_threshold,
+            platinum_threshold: p.platinum_threshold,
+        }))
+    }
+
+    async fn customer_loyalty_account(
+        &self,
+        ctx: &Context<'_>,
+        account_id: Option<Uuid>,
+        phone: Option<String>,
+    ) -> GqlResult<Option<LoyaltyAccountOut>> {
+        let user = require_user(ctx)?;
+        let allowed = user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER");
+        if !allowed {
+            return Err(GqlError::new("الوصول مرفوض: غير مصرح لك بقراءة بيانات ولاء العملاء."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let acc = svc
+            .get_account(user.tenant_id, account_id, phone.as_deref())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(acc.map(|a| LoyaltyAccountOut {
+            id: a.id,
+            tenant_id: a.tenant_id,
+            customer_phone_normalized: a.customer_phone_normalized,
+            display_name: a.display_name,
+            points_balance: a.points_balance,
+            lifetime_points_earned: a.lifetime_points_earned,
+            tier: a.tier,
+            is_active: a.is_active,
+        }))
+    }
+
+    async fn loyalty_transactions(
+        &self,
+        ctx: &Context<'_>,
+        account_id: Uuid,
+        limit: Option<i32>,
+        offset: Option<i32>,
+    ) -> GqlResult<Vec<LoyaltyTransactionOut>> {
+        let user = require_user(ctx)?;
+        let allowed = user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER");
+        if !allowed {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let rows = svc
+            .list_transactions(user.tenant_id, account_id, limit.unwrap_or(50), offset.unwrap_or(0))
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(rows
+            .into_iter()
+            .map(|t| LoyaltyTransactionOut {
+                id: t.id,
+                account_id: t.account_id,
+                order_id: t.order_id,
+                tx_type: t.tx_type,
+                points_delta: t.points_delta,
+                balance_after: t.balance_after,
+                idempotency_key: t.idempotency_key,
+                reason: t.reason,
+                created_at: t.created_at,
             })
             .collect())
     }
@@ -753,6 +911,177 @@ impl MutationRoot {
         svc.superdev_sweep_due_subscriptions(chrono::Utc::now())
             .await
             .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn register_loyalty_customer(
+        &self,
+        ctx: &Context<'_>,
+        phone: String,
+        display_name: Option<String>,
+    ) -> GqlResult<LoyaltyAccountOut> {
+        let user = require_user(ctx)?;
+        if !(user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER"))
+        {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let a = svc
+            .register_customer(user.tenant_id, &phone, display_name.as_deref())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(LoyaltyAccountOut {
+            id: a.id,
+            tenant_id: a.tenant_id,
+            customer_phone_normalized: a.customer_phone_normalized,
+            display_name: a.display_name,
+            points_balance: a.points_balance,
+            lifetime_points_earned: a.lifetime_points_earned,
+            tier: a.tier,
+            is_active: a.is_active,
+        })
+    }
+
+    async fn redeem_loyalty_points(
+        &self,
+        ctx: &Context<'_>,
+        account_id: Uuid,
+        points: i64,
+        order_id: Option<Uuid>,
+        order_amount: String,
+        idempotency_key: Uuid,
+    ) -> GqlResult<i64> {
+        let user = require_user(ctx)?;
+        if !(user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER"))
+        {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        svc.redeem_points(
+            user.tenant_id,
+            user.user_id,
+            account_id,
+            points,
+            order_id,
+            &order_amount,
+            idempotency_key,
+        )
+        .await
+        .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn adjust_loyalty_points(
+        &self,
+        ctx: &Context<'_>,
+        account_id: Uuid,
+        points_delta: i64,
+        reason: String,
+        idempotency_key: Uuid,
+    ) -> GqlResult<i64> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        svc.adjust_points(
+            user.tenant_id,
+            user.user_id,
+            account_id,
+            points_delta,
+            &reason,
+            idempotency_key,
+        )
+        .await
+        .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn reverse_loyalty_order_earn(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        reason: String,
+        idempotency_key: Uuid,
+    ) -> GqlResult<i64> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        svc.reverse_order_earn(user.tenant_id, user.user_id, order_id, &reason, idempotency_key)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn superdev_process_order_delivered_loyalty(
+        &self,
+        ctx: &Context<'_>,
+        input: OrderDeliveredLoyaltyInput,
+    ) -> GqlResult<String> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let outcome = svc
+            .handle_order_delivered_loyalty(resto_core::loyalty::OrderDeliveredLoyaltyEvent {
+                event_id: input.event_id,
+                idempotency_key: input.idempotency_key,
+                tenant_id: input.tenant_id,
+                customer_id: input.customer_id,
+                customer_phone: input.customer_phone,
+                order_id: input.order_id,
+                order_subtotal_minor: input.order_subtotal_minor,
+                delivery_fee_minor: input.delivery_fee_minor,
+                currency_minor_factor: input.currency_minor_factor,
+                occurred_at_epoch_ms: input.occurred_at_epoch_ms,
+            })
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(format!("{outcome:?}"))
     }
 }
 
