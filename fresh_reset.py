@@ -54,8 +54,8 @@ def clean_installation():
     host = "127.0.0.1"
     port = 5432
     db_name = "restaurant_db"
-    db_user = "postgres"
-    db_pass = "0918147613a"
+    db_user = os.environ.get("DB_USER", "postgres")
+    db_pass = os.environ.get("DB_PASSWORD", "")
 
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -91,16 +91,18 @@ def clean_installation():
         except Exception as e:
             print(f" ! تنبيه عند تصفير PostgreSQL: {e}")
 
-    # 5. كتابة ملف .env جديد ونظيف بدون بيانات أجهزة أو مطاعم سابقة
-    new_backend_env = """# Fresh Production Environment Settings
+    # 5. كتابة ملف .env جديد ونظيف بمفتاح سري عشوائي بدون أسرار ثابتة
+    import secrets
+    fresh_secret_key = secrets.token_urlsafe(50)
+    new_backend_env = f"""# Fresh Production Environment Settings
 USE_POSTGRES=True
 DB_NAME=restaurant_db
-DB_USER=postgres
-DB_PASSWORD=0918147613a
+DB_USER={db_user}
+DB_PASSWORD={db_pass}
 DB_HOST=127.0.0.1
 DB_PORT=5432
-DEBUG=True
-SECRET_KEY=django-insecure-fresh-restoerp-setup-key-2026-clean-instance
+DEBUG=False
+SECRET_KEY={fresh_secret_key}
 """
     try:
         with open(BACKEND_DIR / ".env", "w", encoding="utf-8") as f:

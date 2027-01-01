@@ -50,7 +50,7 @@ export default function SuperDevPostgresGuide({ developerName }: SuperDevPostgre
 
     // Advanced / customizable parameters (with smart defaults)
     const [dbUser, setDbUser] = useState('postgres');
-    const [dbPassword, setDbPassword] = useState('0918147613a');
+    const [dbPassword, setDbPassword] = useState('');
     const [dbName, setDbName] = useState('restaurant_db');
     const [dbHost, setDbHost] = useState('127.0.0.1');
     const [dbPort, setDbPort] = useState('5432');
@@ -120,7 +120,7 @@ GRANT ALL PRIVILEGES ON DATABASE restaurant_db TO postgres;`;
 USE_POSTGRES=True
 DB_NAME=restaurant_db
 DB_USER=postgres
-DB_PASSWORD=0918147613a
+DB_PASSWORD=your_strong_db_password
 DB_HOST=127.0.0.1
 DB_PORT=5432`;
 
@@ -414,11 +414,7 @@ python manage.py migrate`;
                     <ul className="text-xs text-gray-600 dark:text-slate-300 pr-12 list-disc space-y-1">
                         <li>اجعل المنفذ الافتراضي هو <strong className="font-mono text-indigo-600 dark:text-indigo-400">5432</strong>.</li>
                         <li>
-                            اجعل كلمة مرور المستخدم <code className="font-mono text-gray-800 dark:text-gray-200 font-bold">postgres</code> هي:{' '}
-                            <strong className="font-mono text-emerald-600 dark:text-emerald-400 font-bold bg-gray-100 dark:bg-slate-800 px-2 py-0.5 rounded">
-                                0918147613a
-                            </strong>{' '}
-                            (وهي القيمة الافتراضية المدمجة في إعدادات النظام)، أو اختر كلمة مرور أخرى واكتبها في خيارات الزر أعلاه.
+                            اجعل كلمة مرور المستخدم <code className="font-mono text-gray-800 dark:text-gray-200 font-bold">postgres</code> قوية وآمنة، ثم أدخل نفس كلمة المرور داخل ملف <code className="font-mono bg-gray-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">.env</code> أو في خيارات الإعداد أعلاه.
                         </li>
                     </ul>
                 </div>
@@ -571,7 +567,7 @@ python manage.py migrate`;
                     </div>
                     <ul className="text-xs text-amber-900/90 dark:text-amber-200/90 space-y-2 pr-6 list-disc">
                         <li>
-                            <strong>فشل تسجيل الدخول (Password authentication failed):</strong> تأكد أن كلمة المرور المعينة أثناء تثبيت PostgreSQL تطابق <code className="font-mono bg-white/70 dark:bg-black/40 px-1 py-0.5 rounded">0918147613a</code> أو مطابقة لما هو مكتوب في خانة كلمة المرور أعلاه.
+                            <strong>فشل تسجيل الدخول (Password authentication failed):</strong> تأكد أن كلمة المرور المعينة أثناء تثبيت PostgreSQL مطابقة لقيمة <code className="font-mono bg-white/70 dark:bg-black/40 px-1 py-0.5 rounded">DB_PASSWORD</code> في ملف <code className="font-mono">.env</code> أو لما أدخلته في خانة كلمة المرور أعلاه.
                         </li>
                         <li>
                             <strong>الخدمة متوقفة (Connection Refused):</strong> اضغط على <kbd className="bg-white/80 dark:bg-black/50 px-1.5 py-0.5 rounded font-mono">Win + R</kbd> واكتب <code className="font-mono">services.msc</code> وتأكد أن خدمة <code className="font-mono">postgresql-x64-xx</code> بحالة <strong>Running</strong>.

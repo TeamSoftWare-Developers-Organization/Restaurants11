@@ -1,7 +1,9 @@
+import base64
 from datetime import timedelta
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
 import platform
 import sys
@@ -13,17 +15,20 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.utils import timezone
 
-from .models import SystemLicense
+from .models import RevokedLicense, SystemLicense
 
-# القيم الافتراضية مع إمكانية تجاوزها من متغيرات البيئة في الخوادم السحابية
-LICENSE_SECRET_SALT = os.environ.get(
-    "LICENSE_SECRET_SALT",
+# مفاتيح التراخيص: لا يتم تضمين كلمات مرور المطورين في الكود المصدري (Fail-Closed)
+LICENSE_SECRET_SALT = os.environ.get("LICENSE_SECRET_SALT", "")
+# يُستخدم الملح القديم مؤقتاً فقط للتحقق العكسي من تراخيص العملاء القدامى (HMAC v1) أثناء فترة الترحيل إلى Ed25519
+LEGACY_HMAC_LICENSE_SALT = os.environ.get(
+    "LEGACY_HMAC_LICENSE_SALT",
     "RestaurantManagement-OfflineKeySalt-2026-v1",
 )
-SUPERDEV_MASTER_PASSCODE = os.environ.get(
-    "SUPERDEV_MASTER_PASSCODE",
-    "superdev-zafer-ayoub-2026",
-)
+ALLOW_LEGACY_HMAC_KEYS = os.environ.get("ALLOW_LEGACY_HMAC_KEYS", "true").strip().lower() in ("true", "1", "yes")
+LICENSE_ED25519_PUBLIC_KEY_B64 = os.environ.get("LICENSE_ED25519_PUBLIC_KEY", "").strip()
+LICENSE_TENANT_ID = os.environ.get("LICENSE_TENANT_ID", "").strip()
+
+SUPERDEV_MASTER_PASSCODE = os.environ.get("SUPERDEV_MASTER_PASSCODE", "")
 
 SUPERDEV_AUTHORIZED_MACHINE_IDS = {
     "E165-594A-81A8-FF6F",  # جهاز ظافر الأساسي
@@ -140,11 +145,58 @@ def get_or_create_machine_id() -> str:
         return "MACH-REST-2026-CORE"
 
 
+def _get_signing_hmac_salt() -> str:
+    return LICENSE_SECRET_SALT or LEGACY_HMAC_LICENSE_SALT
+
+
+def _verify_ed25519_license_token(machine_id: str, candidate_key: str, expected_tenant_id: Optional[str] = None) -> bool:
+    """
+    التحقق اللامتماثل (Ed25519) من رمز ترخيص بصيغة:
+    RS2.<base64url(payload_json)>.<base64url(signature)>
+    يضمن عدم قدرة أي جهة على تزوير مفاتيح دون امتلاك المفتاح الخاص (Private Key).
+    """
+    if not candidate_key or not candidate_key.startswith("RS2.") or not LICENSE_ED25519_PUBLIC_KEY_B64:
+        return False
+
+    parts = candidate_key.strip().split(".")
+    if len(parts) != 3:
+        return False
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        def _b64d(segment: str) -> bytes:
+            pad = "=" * (-len(segment) % 4)
+            return base64.urlsafe_b64decode(segment + pad)
+
+        pub_bytes = base64.b64decode(LICENSE_ED25519_PUBLIC_KEY_B64)
+        pub_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        payload_bytes = _b64d(parts[1])
+        signature = _b64d(parts[2])
+        pub_key.verify(signature, payload_bytes)
+
+        payload = json.loads(payload_bytes.decode("utf-8"))
+        token_mid = str(payload.get("machine_id", "")).strip().upper()
+        if token_mid != (machine_id or "").strip().upper():
+            return False
+
+        # عزل النطاق (tenant_id) إذا كان محدداً في البيئة أو التوكن
+        required_tenant = (expected_tenant_id or LICENSE_TENANT_ID or "").strip()
+        token_tenant = str(payload.get("tenant_id", "")).strip()
+        if required_tenant and token_tenant != required_tenant:
+            return False
+
+        return True
+    except Exception:
+        return False
+
+
 def generate_valid_product_key(machine_id: str) -> str:
-    """توليد مفتاح ترخيص صالح بصيغة XXXX-XXXX-XXXX-XXXX"""
+    """توليد مفتاح ترخيص تقليدي (HMAC-SHA256) بصيغة XXXX-XXXX-XXXX-XXXX لأغراض التوافق المؤقت."""
     clean_id = (machine_id or "").replace("-", "").replace(" ", "").strip().upper()
+    salt = _get_signing_hmac_salt()
     signature = hmac.new(
-        LICENSE_SECRET_SALT.encode("utf-8"),
+        salt.encode("utf-8"),
         clean_id.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest().upper()
@@ -154,23 +206,76 @@ def generate_valid_product_key(machine_id: str) -> str:
 
 def _normalize_key_format(raw_key: str) -> str:
     """توحيد صيغة المفتاح المدخل سواء أُدخل بشرطات أو بدونها"""
-    stripped = (raw_key or "").replace("-", "").replace(" ", "").strip().upper()
+    cleaned = (raw_key or "").strip()
+    if cleaned.startswith("RS2."):
+        return cleaned
+    stripped = cleaned.replace("-", "").replace(" ", "").upper()
     match len(stripped):
         case 16:
             return f"{stripped[0:4]}-{stripped[4:8]}-{stripped[8:12]}-{stripped[12:16]}"
         case _:
-            return (raw_key or "").strip().upper().replace(" ", "")
+            return cleaned.upper().replace(" ", "")
 
 
-def verify_product_key(machine_id: str, candidate_key: str) -> bool:
-    """التحقق الرياضي الآمن من صحة مفتاح المنتج أوفلاين"""
+def is_license_revoked(
+    machine_id: str = "",
+    candidate_key: str = "",
+    tenant_id: Optional[str] = None,
+) -> bool:
+    """التحقق مما إذا كان الجهاز أو النطاق أو المفتاح مدرجاً في قائمة الإلغاء والعزل."""
+    try:
+        from django.db.models import Q
+
+        query = Q()
+        clean_mid = (machine_id or "").strip().upper()
+        clean_tenant = (tenant_id or LICENSE_TENANT_ID or "").strip()
+        clean_key = (candidate_key or "").strip()
+
+        if clean_mid:
+            query |= Q(machine_id__iexact=clean_mid)
+        if clean_tenant:
+            query |= Q(tenant_id=clean_tenant)
+        if clean_key:
+            key_hash = hashlib.sha256(clean_key.encode("utf-8")).hexdigest()
+            query |= Q(token_hash=key_hash)
+
+        if not query:
+            return False
+        return RevokedLicense.objects.filter(query).exists()
+    except Exception:
+        return False
+
+
+def verify_product_key(machine_id: str, candidate_key: str, expected_tenant_id: Optional[str] = None) -> bool:
+    """التحقق الرياضي الآمن (Dual-Verify): يقبل Ed25519 (RS2.*) أولاً ثم HMAC التقليدي أثناء فترة الترحيل."""
     match bool(machine_id and candidate_key):
         case False:
             return False
 
-    expected_key = generate_valid_product_key(machine_id)
-    clean_candidate = _normalize_key_format(candidate_key)
-    return hmac.compare_digest(clean_candidate, expected_key)
+    if is_license_revoked(machine_id=machine_id, candidate_key=candidate_key, tenant_id=expected_tenant_id):
+        return False
+
+    raw = candidate_key.strip()
+    if raw.startswith("RS2."):
+        return _verify_ed25519_license_token(machine_id, raw, expected_tenant_id=expected_tenant_id)
+
+    if not ALLOW_LEGACY_HMAC_KEYS:
+        return False
+
+    clean_candidate = _normalize_key_format(raw)
+    salts_to_check = []
+    if LICENSE_SECRET_SALT:
+        salts_to_check.append(LICENSE_SECRET_SALT)
+    if LEGACY_HMAC_LICENSE_SALT and LEGACY_HMAC_LICENSE_SALT not in salts_to_check:
+        salts_to_check.append(LEGACY_HMAC_LICENSE_SALT)
+
+    clean_id = (machine_id or "").replace("-", "").replace(" ", "").strip().upper()
+    for salt in salts_to_check:
+        sig = hmac.new(salt.encode("utf-8"), clean_id.encode("utf-8"), hashlib.sha256).hexdigest().upper()
+        expected_key = f"{sig[0:4]}-{sig[4:8]}-{sig[8:12]}-{sig[12:16]}"
+        if hmac.compare_digest(clean_candidate, expected_key):
+            return True
+    return False
 
 
 class LicenseService:
@@ -305,6 +410,9 @@ class LicenseService:
             case True:
                 lic.is_activated = True
                 lic.product_key = formatted_key
+                lic.signature_version = "ed25519_v2" if formatted_key.startswith("RS2.") else "hmac_v1"
+                if LICENSE_TENANT_ID:
+                    lic.tenant_id = LICENSE_TENANT_ID
                 lic.license_type = "LIFETIME"
                 lic.activated_at = timezone.now()
                 lic.save()
@@ -315,8 +423,9 @@ class LicenseService:
 
 def generate_superdev_device_token(developer_name: str = "superdev") -> str:
     clean_name = (developer_name or "superdev").strip().lower()
+    salt = _get_signing_hmac_salt()
     signature = hmac.new(
-        LICENSE_SECRET_SALT.encode("utf-8"),
+        salt.encode("utf-8"),
         f"SUPERDEV-DEVICE-AUTHORIZED-{clean_name}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest().upper()

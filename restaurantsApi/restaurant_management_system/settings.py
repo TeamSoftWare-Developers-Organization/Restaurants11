@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 
 from pathlib import Path
 import os
+import secrets
 import sys
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -76,11 +77,41 @@ except ImportError:
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
+def _load_or_generate_secret_key() -> str:
+    """قراءة SECRET_KEY من البيئة أو توليد مفتاح عشوائي دائم لكل تثبيت دون تضمين سر ثابت في الكود."""
+    env_key = os.environ.get('SECRET_KEY', '').strip()
+    if env_key:
+        return env_key
+
+    key_file = DATA_DIR / '.secret_key'
+    try:
+        if key_file.exists():
+            stored = key_file.read_text(encoding='utf-8').strip()
+            if len(stored) >= 32:
+                return stored
+        generated = secrets.token_urlsafe(50)
+        key_file.write_text(generated, encoding='utf-8')
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return generated
+    except OSError:
+        return secrets.token_urlsafe(50)
+
+
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-gpylx5u^ascj7xj#5^*d0*ym-p+1ckaq(ok501ao2&n9*u1ddh'
+SECRET_KEY = _load_or_generate_secret_key()
+
+# دعم التدوير التدريجي لمفاتيح الجلسات والرموز دون قطع الخدمة عن المستخدمين الحاليين
+SECRET_KEY_FALLBACKS = [
+    k.strip()
+    for k in os.environ.get('SECRET_KEY_FALLBACKS', '').split(',')
+    if k.strip()
+]
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DEBUG', 'False').lower() in ('true', '1', 'yes')
 
 ALLOWED_HOSTS = ['*']
 
@@ -155,7 +186,7 @@ DATABASE_URL = os.environ.get('DATABASE_URL')
 USE_POSTGRES = os.environ.get('USE_POSTGRES', 'True').lower() in ('true', '1', 'yes')
 DB_NAME = os.environ.get('DB_NAME', 'restaurant_db')
 DB_USER = os.environ.get('DB_USER', 'postgres')
-DB_PASSWORD = os.environ.get('DB_PASSWORD', '0918147613a')
+DB_PASSWORD = os.environ.get('DB_PASSWORD', '')
 DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
 DB_PORT = os.environ.get('DB_PORT', '5432')
 

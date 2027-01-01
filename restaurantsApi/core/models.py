@@ -304,12 +304,23 @@ class SystemLicense(models.Model):
         ("CLOUD", "ترخيص سحابي غير محدود (Cloud Unlimited)"),
     ]
 
+    tenant_id = models.CharField(
+        max_length=64,
+        default="default",
+        db_index=True,
+        verbose_name="معرف المستأجر/النطاق (Tenant ID)",
+    )
     machine_id = models.CharField(max_length=64, unique=True, verbose_name="معرف الجهاز الفريد (Machine ID)")
     installed_at = models.DateTimeField(default=timezone.now, verbose_name="تاريخ أول تثبيت وتشغيل")
     trial_days = models.PositiveIntegerField(default=15, verbose_name="عدد الأيام التجريبية")
     trial_hours = models.FloatField(default=360.0, verbose_name="مدة الفترة التجريبية بالساعات")
     is_activated = models.BooleanField(default=False, verbose_name="هل النظام مفعل بصفة دائمة")
-    product_key = models.CharField(max_length=64, blank=True, null=True, verbose_name="مفتاح المنتج المسجل")
+    product_key = models.CharField(max_length=512, blank=True, null=True, verbose_name="مفتاح أو رمز الترخيص المسجل")
+    signature_version = models.CharField(
+        max_length=16,
+        default="hmac_v1",
+        verbose_name="إصدار التوقيع (hmac_v1 / ed25519_v2)",
+    )
     activated_at = models.DateTimeField(blank=True, null=True, verbose_name="تاريخ ووقت التفعيل")
     license_type = models.CharField(max_length=20, choices=LICENSE_TYPE_CHOICES, default="TRIAL", verbose_name="نوع الترخيص")
 
@@ -402,3 +413,23 @@ class SystemLicense(models.Model):
                 return bool(self.is_activated and (self.product_key or "").strip())
             case _:
                 return bool(self.is_activated or self.is_trial_active)
+
+
+class RevokedLicense(models.Model):
+    """
+    قائمة الإلغاء والعزل للتراخيص أو التجارب المسروقة/المتضررة.
+    تسمح بعزل tenant_id أو machine_id أو بصمة مفتاح دون التأثير على بقية العملاء.
+    """
+    tenant_id = models.CharField(max_length=64, blank=True, default="", db_index=True, verbose_name="معرف المستأجر")
+    machine_id = models.CharField(max_length=64, blank=True, default="", db_index=True, verbose_name="معرف الجهاز")
+    token_hash = models.CharField(max_length=64, blank=True, default="", db_index=True, verbose_name="بصمة SHA-256 للمفتاح/الرمز")
+    reason = models.CharField(max_length=255, blank=True, default="", verbose_name="سبب الإلغاء أو العزل")
+    revoked_at = models.DateTimeField(default=timezone.now, verbose_name="تاريخ الإلغاء")
+
+    class Meta:
+        verbose_name = "ترخيص ملغى / معزول"
+        verbose_name_plural = "التراخيص الملغاة / المعزولة"
+
+    def __str__(self):
+        target = self.machine_id or self.tenant_id or self.token_hash[:12]
+        return f"ملغى: {target} ({self.reason or 'بدون سبب'})"
