@@ -55,6 +55,13 @@ yarn-error.log*
 .env.production.local
 .secret_key
 *.secret_key
+openbao_data/
+*unseal*.json
+*unseal*.txt
+*bao-token*
+*openbao-init*
+*.pem
+*.key
 
 # IDEs
 .idea/

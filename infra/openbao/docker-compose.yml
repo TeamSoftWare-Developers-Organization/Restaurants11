@@ -1,0 +1,19 @@
+services:
+  openbao:
+    # ثبّت إصداراً محدداً في الإنتاج بدلاً من latest
+    image: openbao/openbao:2.1.0
+    container_name: restoerp-openbao
+    restart: unless-stopped
+    command: ["server", "-config=/openbao/config/openbao.hcl"]
+    ports:
+      - "127.0.0.1:8200:8200"
+    volumes:
+      - ./openbao.hcl:/openbao/config/openbao.hcl:ro
+      - openbao_data:/openbao/file
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_add:
+      - IPC_LOCK
+
+volumes:
+  openbao_data:

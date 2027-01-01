@@ -258,7 +258,13 @@ def is_license_revoked(
         clean_key = (candidate_key or "").strip()
 
         if clean_mid:
-            query |= Q(machine_id__iexact=clean_mid)
+            mids_to_check = [clean_mid]
+            if ALLOW_LEGACY_HMAC_KEYS:
+                for leg in get_legacy_machine_ids():
+                    if leg not in mids_to_check:
+                        mids_to_check.append(leg)
+            for m in mids_to_check:
+                query |= Q(machine_id__iexact=m)
         if clean_tenant:
             query |= Q(tenant_id=clean_tenant)
         if clean_key:
