@@ -213,6 +213,34 @@ pub struct PickupQrIssueOut {
 }
 
 #[derive(SimpleObject)]
+pub struct DriverOut {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub phone_normalized: String,
+    pub vehicle_type: String,
+    pub commission_type: String,
+    pub commission_value: i64,
+    pub is_available: bool,
+    pub is_active: bool,
+}
+
+#[derive(SimpleObject)]
+pub struct CustodyItemOut {
+    pub id: Uuid,
+    pub assignment_id: Uuid,
+    pub order_id: Uuid,
+    pub driver_id: Uuid,
+    pub payment_mode: String,
+    pub cod_expected_minor: i64,
+    pub commission_earned_minor: i64,
+    pub settlement_mode: String,
+    pub expected_cash_handover_minor: i64,
+    pub driver_payout_due_minor: i64,
+    pub status: String,
+}
+
+#[derive(SimpleObject)]
 pub struct DeliveryCompletionOut {
     pub assignment_id: Uuid,
     pub order_id: Uuid,
@@ -635,6 +663,162 @@ impl QueryRoot {
                 estimated_distance_m: d.estimated_distance_m,
                 delivery_fee_minor: d.delivery_fee_minor,
                 payment_mode: d.payment_mode,
+            })
+            .collect())
+    }
+
+    async fn drivers(&self, ctx: &Context<'_>) -> GqlResult<Vec<DriverOut>> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let list = svc
+            .list_drivers(user.tenant_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(list
+            .into_iter()
+            .map(|d| DriverOut {
+                id: d.id,
+                user_id: d.user_id,
+                full_name: d.full_name,
+                phone_normalized: d.phone_normalized,
+                vehicle_type: d.vehicle_type,
+                commission_type: d.commission_type,
+                commission_value: d.commission_value,
+                is_available: d.is_available,
+                is_active: d.is_active,
+            })
+            .collect())
+    }
+
+    async fn my_active_deliveries(&self, ctx: &Context<'_>) -> GqlResult<Vec<ActiveDeliveryOut>> {
+        let user = require_user(ctx)?;
+        if !user.role.eq_ignore_ascii_case("DRIVER") {
+            return Err(GqlError::new("الوصول مرفوض: للسائقين فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let list = svc
+            .list_my_active_deliveries(user.tenant_id, user.user_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(list
+            .into_iter()
+            .map(|d| ActiveDeliveryOut {
+                order_id: d.order_id,
+                invoice_number: d.invoice_number,
+                status: d.status,
+                branch_name: d.branch_name,
+                area_label: d.area_label,
+                payment_mode: d.payment_mode,
+                order_total_minor: d.order_total_minor,
+                delivery_fee_minor: d.delivery_fee_minor,
+                customer_name: d.customer_name,
+                customer_phone: d.customer_phone,
+                customer_address_full: d.customer_address_full,
+                customer_lat: d.customer_lat,
+                customer_lng: d.customer_lng,
+            })
+            .collect())
+    }
+
+    async fn driver_custody_items(
+        &self,
+        ctx: &Context<'_>,
+        driver_id: Option<Uuid>,
+        status: Option<String>,
+    ) -> GqlResult<Vec<CustodyItemOut>> {
+        let user = require_user(ctx)?;
+        let is_driver = user.role.eq_ignore_ascii_case("DRIVER");
+        let is_manager = user.is_superdev || user.role.eq_ignore_ascii_case("MANAGER");
+        if !is_driver && !is_manager {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let list = svc
+            .list_driver_custody_items(
+                user.tenant_id,
+                if is_manager { driver_id } else { None },
+                if is_driver && !is_manager {
+                    Some(user.user_id)
+                } else {
+                    None
+                },
+                status.as_deref(),
+            )
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(list
+            .into_iter()
+            .map(|c| CustodyItemOut {
+                id: c.id,
+                assignment_id: c.assignment_id,
+                order_id: c.order_id,
+                driver_id: c.driver_id,
+                payment_mode: c.payment_mode,
+                cod_expected_minor: c.cod_expected_minor,
+                commission_earned_minor: c.commission_earned_minor,
+                settlement_mode: c.settlement_mode,
+                expected_cash_handover_minor: c.expected_cash_handover_minor,
+                driver_payout_due_minor: c.driver_payout_due_minor,
+                status: c.status,
+            })
+            .collect())
+    }
+
+    async fn driver_settlements(
+        &self,
+        ctx: &Context<'_>,
+        driver_id: Option<Uuid>,
+    ) -> GqlResult<Vec<DriverSettlementOut>> {
+        let user = require_user(ctx)?;
+        let is_driver = user.role.eq_ignore_ascii_case("DRIVER");
+        let is_manager = user.is_superdev || user.role.eq_ignore_ascii_case("MANAGER");
+        if !is_driver && !is_manager {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let list = svc
+            .list_driver_settlements(
+                user.tenant_id,
+                if is_manager { driver_id } else { None },
+                if is_driver && !is_manager {
+                    Some(user.user_id)
+                } else {
+                    None
+                },
+            )
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(list
+            .into_iter()
+            .map(|s| DriverSettlementOut {
+                id: s.id,
+                driver_id: s.driver_id,
+                settlement_mode: s.settlement_mode,
+                item_count: s.item_count,
+                expected_cash_handover_minor: s.expected_cash_handover_minor,
+                actual_cash_received_minor: s.actual_cash_received_minor,
+                total_commission_minor: s.total_commission_minor,
+                driver_payout_due_minor: s.driver_payout_due_minor,
+                variance_minor: s.variance_minor,
+                treasury_receipt_no: s.treasury_receipt_no,
             })
             .collect())
     }
@@ -1360,6 +1544,91 @@ impl MutationRoot {
             custody_item_id: r.custody_item_id,
             loyalty_emitted: r.loyalty_emitted,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_ready_delivery_dispatch(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        branch_name: String,
+        invoice_number: String,
+        payment_mode: String,
+        order_subtotal_minor: i64,
+        delivery_fee_minor: i64,
+        area_label: String,
+        estimated_distance_m: Option<i32>,
+        customer_name: Option<String>,
+        customer_phone: Option<String>,
+        customer_address_full: Option<String>,
+        customer_lat: Option<String>,
+        customer_lng: Option<String>,
+        customer_id: Option<Uuid>,
+    ) -> GqlResult<RedactedDispatchOut> {
+        let user = require_user(ctx)?;
+        if !(user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("CASHIER"))
+        {
+            return Err(GqlError::new("الوصول مرفوض: إنشاء طلب التوصيل للكاشير والمدير فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let d = svc
+            .create_ready_dispatch(
+                user.tenant_id,
+                order_id,
+                &branch_name,
+                &invoice_number,
+                &payment_mode,
+                order_subtotal_minor,
+                delivery_fee_minor,
+                &area_label,
+                estimated_distance_m,
+                customer_name.as_deref(),
+                customer_phone.as_deref(),
+                customer_address_full.as_deref(),
+                customer_lat.as_deref(),
+                customer_lng.as_deref(),
+                customer_id,
+            )
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(RedactedDispatchOut {
+            order_id: d.order_id,
+            branch_name: d.branch_name,
+            area_label: d.area_label,
+            estimated_distance_m: d.estimated_distance_m,
+            delivery_fee_minor: d.delivery_fee_minor,
+            payment_mode: d.payment_mode,
+        })
+    }
+
+    async fn retry_pending_delivery_loyalty(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+    ) -> GqlResult<bool> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        svc.retry_pending_loyalty_event(user.tenant_id, order_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))
     }
 
     async fn register_loyalty_customer(

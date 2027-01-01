@@ -125,6 +125,19 @@ pub struct PickupQrIssueDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverDto {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub phone_normalized: String,
+    pub vehicle_type: String,
+    pub commission_type: String,
+    pub commission_value: i64,
+    pub is_available: bool,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryCompletionDto {
     pub assignment_id: Uuid,
     pub order_id: Uuid,
@@ -1050,5 +1063,412 @@ impl DeliveryService {
             custody_item_id: custody.id,
             loyalty_emitted,
         })
+    }
+
+    pub async fn list_drivers(&self, tenant_id: TenantId) -> Result<Vec<DriverDto>, DeliveryError> {
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, full_name, phone_normalized, vehicle_type, commission_type, commission_value, is_available, is_active \
+             FROM drivers WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        let _ = tx.commit().await;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(DriverDto {
+                id: r.try_get("id").map_err(|_| DeliveryError::Database)?,
+                user_id: r.try_get("user_id").map_err(|_| DeliveryError::Database)?,
+                full_name: r.try_get("full_name").map_err(|_| DeliveryError::Database)?,
+                phone_normalized: r.try_get("phone_normalized").map_err(|_| DeliveryError::Database)?,
+                vehicle_type: r.try_get("vehicle_type").map_err(|_| DeliveryError::Database)?,
+                commission_type: r.try_get("commission_type").map_err(|_| DeliveryError::Database)?,
+                commission_value: r.try_get("commission_value").map_err(|_| DeliveryError::Database)?,
+                is_available: r.try_get("is_available").map_err(|_| DeliveryError::Database)?,
+                is_active: r.try_get("is_active").map_err(|_| DeliveryError::Database)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// قائمة الطلبات الجارية للسائق الحالي مع فرض التكشف التدريجي للخصوصية:
+    /// - `LOCKED`: يعرض الاسم والهاتف ورقم الفاتورة ويخفي العنوان الكامل و`lat/lng`.
+    /// - `OUT_FOR_DELIVERY`: يكشف العنوان الكامل و`lat/lng` بعد مسح QR الاستلام.
+    pub async fn list_my_active_deliveries(
+        &self,
+        tenant_id: TenantId,
+        driver_user_id: Uuid,
+    ) -> Result<Vec<ActiveDeliveryDto>, DeliveryError> {
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        let driver_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM drivers WHERE tenant_id = $1 AND user_id = $2 AND is_active = TRUE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(driver_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::Forbidden("حساب السائق غير مسجل أو غير فعّال."))?;
+
+        let rows = sqlx::query(
+            "SELECT order_id, invoice_number, status, branch_name, area_label, payment_mode, \
+                    order_total_minor, delivery_fee_minor, customer_name, customer_phone, \
+                    customer_address_full, customer_lat::text AS lat_txt, customer_lng::text AS lng_txt \
+             FROM delivery_assignments \
+             WHERE tenant_id = $1 AND driver_id = $2 AND status IN ('LOCKED', 'OUT_FOR_DELIVERY') \
+             ORDER BY locked_at DESC NULLS LAST, created_at DESC LIMIT 50",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(driver_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        let _ = tx.commit().await;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let status: String = r.try_get("status").map_err(|_| DeliveryError::Database)?;
+            let reveal_location = status == "OUT_FOR_DELIVERY";
+            out.push(ActiveDeliveryDto {
+                order_id: r.try_get("order_id").map_err(|_| DeliveryError::Database)?,
+                invoice_number: r.try_get("invoice_number").map_err(|_| DeliveryError::Database)?,
+                status,
+                branch_name: r.try_get("branch_name").map_err(|_| DeliveryError::Database)?,
+                area_label: r.try_get("area_label").map_err(|_| DeliveryError::Database)?,
+                payment_mode: r.try_get("payment_mode").map_err(|_| DeliveryError::Database)?,
+                order_total_minor: r.try_get("order_total_minor").map_err(|_| DeliveryError::Database)?,
+                delivery_fee_minor: r.try_get("delivery_fee_minor").map_err(|_| DeliveryError::Database)?,
+                customer_name: r.try_get("customer_name").ok().flatten(),
+                customer_phone: r.try_get("customer_phone").ok().flatten(),
+                customer_address_full: if reveal_location {
+                    r.try_get("customer_address_full").ok().flatten()
+                } else {
+                    None
+                },
+                customer_lat: if reveal_location {
+                    r.try_get("lat_txt").ok().flatten()
+                } else {
+                    None
+                },
+                customer_lng: if reveal_location {
+                    r.try_get("lng_txt").ok().flatten()
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_driver_custody_items(
+        &self,
+        tenant_id: TenantId,
+        driver_id_filter: Option<Uuid>,
+        requester_driver_user_id: Option<Uuid>,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<CustodyItemDto>, DeliveryError> {
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        let effective_driver_id = if let Some(user_id) = requester_driver_user_id {
+            let own_id: Uuid = sqlx::query_scalar(
+                "SELECT id FROM drivers WHERE tenant_id = $1 AND user_id = $2 AND is_active = TRUE",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| DeliveryError::Database)?
+            .ok_or(DeliveryError::Forbidden("حساب السائق غير مسجل أو غير فعّال."))?;
+            Some(own_id)
+        } else {
+            driver_id_filter
+        };
+
+        let status_norm = status_filter
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| matches!(s.as_str(), "OPEN" | "SETTLED" | "DISPUTED"));
+
+        let rows = sqlx::query(
+            "SELECT id, assignment_id, order_id, driver_id, payment_mode, cod_expected_minor, \
+                    commission_earned_minor, settlement_mode, expected_cash_handover_minor, \
+                    driver_payout_due_minor, status \
+             FROM driver_custody_items \
+             WHERE tenant_id = $1 \
+               AND ($2::uuid IS NULL OR driver_id = $2) \
+               AND ($3::text IS NULL OR status = $3) \
+             ORDER BY created_at DESC LIMIT 100",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(effective_driver_id)
+        .bind(status_norm)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        let _ = tx.commit().await;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(CustodyItemDto {
+                id: r.try_get("id").map_err(|_| DeliveryError::Database)?,
+                assignment_id: r.try_get("assignment_id").map_err(|_| DeliveryError::Database)?,
+                order_id: r.try_get("order_id").map_err(|_| DeliveryError::Database)?,
+                driver_id: r.try_get("driver_id").map_err(|_| DeliveryError::Database)?,
+                payment_mode: r.try_get("payment_mode").map_err(|_| DeliveryError::Database)?,
+                cod_expected_minor: r.try_get("cod_expected_minor").map_err(|_| DeliveryError::Database)?,
+                commission_earned_minor: r.try_get("commission_earned_minor").map_err(|_| DeliveryError::Database)?,
+                settlement_mode: r.try_get("settlement_mode").map_err(|_| DeliveryError::Database)?,
+                expected_cash_handover_minor: r.try_get("expected_cash_handover_minor").map_err(|_| DeliveryError::Database)?,
+                driver_payout_due_minor: r.try_get("driver_payout_due_minor").map_err(|_| DeliveryError::Database)?,
+                status: r.try_get("status").map_err(|_| DeliveryError::Database)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_driver_settlements(
+        &self,
+        tenant_id: TenantId,
+        driver_id_filter: Option<Uuid>,
+        requester_driver_user_id: Option<Uuid>,
+    ) -> Result<Vec<DriverSettlementDto>, DeliveryError> {
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        let effective_driver_id = if let Some(user_id) = requester_driver_user_id {
+            let own_id: Uuid = sqlx::query_scalar(
+                "SELECT id FROM drivers WHERE tenant_id = $1 AND user_id = $2 AND is_active = TRUE",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| DeliveryError::Database)?
+            .ok_or(DeliveryError::Forbidden("حساب السائق غير مسجل أو غير فعّال."))?;
+            Some(own_id)
+        } else {
+            driver_id_filter
+        };
+
+        let rows = sqlx::query(
+            "SELECT id, driver_id, settlement_mode, item_count, expected_cash_handover_minor, \
+                    actual_cash_received_minor, total_commission_minor, driver_payout_due_minor, \
+                    variance_minor, treasury_receipt_no \
+             FROM driver_settlements \
+             WHERE tenant_id = $1 \
+               AND ($2::uuid IS NULL OR driver_id = $2) \
+             ORDER BY settled_at DESC LIMIT 100",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(effective_driver_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        let _ = tx.commit().await;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(DriverSettlementDto {
+                id: r.try_get("id").map_err(|_| DeliveryError::Database)?,
+                driver_id: r.try_get("driver_id").map_err(|_| DeliveryError::Database)?,
+                settlement_mode: r.try_get("settlement_mode").map_err(|_| DeliveryError::Database)?,
+                item_count: r.try_get("item_count").map_err(|_| DeliveryError::Database)?,
+                expected_cash_handover_minor: r.try_get("expected_cash_handover_minor").map_err(|_| DeliveryError::Database)?,
+                actual_cash_received_minor: r.try_get("actual_cash_received_minor").map_err(|_| DeliveryError::Database)?,
+                total_commission_minor: r.try_get("total_commission_minor").map_err(|_| DeliveryError::Database)?,
+                driver_payout_due_minor: r.try_get("driver_payout_due_minor").map_err(|_| DeliveryError::Database)?,
+                variance_minor: r.try_get("variance_minor").map_err(|_| DeliveryError::Database)?,
+                treasury_receipt_no: r.try_get("treasury_receipt_no").map_err(|_| DeliveryError::Database)?,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_ready_dispatch(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        branch_name: &str,
+        invoice_number: &str,
+        payment_mode: &str,
+        order_subtotal_minor: i64,
+        delivery_fee_minor: i64,
+        area_label: &str,
+        estimated_distance_m: Option<i32>,
+        customer_name: Option<&str>,
+        customer_phone: Option<&str>,
+        customer_address_full: Option<&str>,
+        customer_lat: Option<&str>,
+        customer_lng: Option<&str>,
+        customer_id: Option<Uuid>,
+    ) -> Result<RedactedDispatchDto, DeliveryError> {
+        let pm = payment_mode.trim().to_ascii_uppercase();
+        if pm != "COD" && pm != "PREPAID" {
+            return Err(DeliveryError::InvalidInput("نوع الدفع يجب أن يكون COD أو PREPAID."));
+        }
+        if order_subtotal_minor < 0 || delivery_fee_minor < 0 {
+            return Err(DeliveryError::InvalidInput("المبالغ المالية لا يمكن أن تكون سالبة."));
+        }
+        let order_total_minor = order_subtotal_minor
+            .checked_add(delivery_fee_minor)
+            .ok_or(DeliveryError::InvalidInput("تجاوز المبلغ الحد المسموح."))?;
+
+        let assignment_id = Uuid::new_v4();
+        let now = Utc::now();
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        sqlx::query(
+            "INSERT INTO delivery_assignments ( \
+                id, tenant_id, order_id, branch_name, invoice_number, status, payment_mode, \
+                order_subtotal_minor, delivery_fee_minor, order_total_minor, area_label, \
+                estimated_distance_m, customer_name, customer_phone, customer_address_full, \
+                customer_lat, customer_lng, customer_id \
+             ) VALUES ( \
+                $1,$2,$3,$4,$5,'READY',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::numeric,$16::numeric,$17 \
+             )",
+        )
+        .bind(assignment_id)
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .bind(branch_name.trim())
+        .bind(invoice_number.trim())
+        .bind(&pm)
+        .bind(order_subtotal_minor)
+        .bind(delivery_fee_minor)
+        .bind(order_total_minor)
+        .bind(area_label.trim())
+        .bind(estimated_distance_m)
+        .bind(customer_name.map(str::trim))
+        .bind(customer_phone.map(str::trim))
+        .bind(customer_address_full.map(str::trim))
+        .bind(customer_lat.map(str::trim).filter(|s| !s.is_empty()))
+        .bind(customer_lng.map(str::trim).filter(|s| !s.is_empty()))
+        .bind(customer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_delivery_db_err(&e))?;
+
+        tx.commit().await.map_err(|e| map_delivery_db_err(&e))?;
+
+        if let Some(ref hub) = self.hub {
+            hub.publish_driver(DriverDispatchEvent {
+                tenant_id: tenant_id.to_string(),
+                driver_id: String::new(),
+                event_type: DriverDispatchEventType::OrderReady as i32,
+                order_ref: order_id.to_string(),
+                branch_name: branch_name.trim().to_string(),
+                approx_area: area_label.trim().to_string(),
+                approx_distance_km: estimated_distance_m
+                    .map(|m| format!("{}.{}", m / 1000, (m % 1000) / 100))
+                    .unwrap_or_default(),
+                delivery_fee_decimal: format!("{}.{:02}", delivery_fee_minor / 100, delivery_fee_minor % 100),
+                event_epoch_ms: now.timestamp_millis(),
+            });
+        }
+
+        Ok(RedactedDispatchDto {
+            order_id,
+            branch_name: branch_name.trim().to_string(),
+            area_label: area_label.trim().to_string(),
+            estimated_distance_m,
+            delivery_fee_minor,
+            payment_mode: pm,
+        })
+    }
+
+    /// إعادة محاولة إطلاق حدث الولاء لطلب `DELIVERED` لم يُسجَّل له `loyalty_emitted_at`.
+    pub async fn retry_pending_loyalty_event(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<bool, DeliveryError> {
+        let consumer = self
+            .loyalty_consumer
+            .as_ref()
+            .ok_or(DeliveryError::Forbidden("خدمة الولاء غير مفعلة."))?;
+        let now = Utc::now();
+
+        let mut tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        let r = sqlx::query(
+            "SELECT id, status, order_subtotal_minor, delivery_fee_minor, customer_id, customer_phone, \
+                    loyalty_idempotency_key, loyalty_emitted_at \
+             FROM delivery_assignments WHERE tenant_id = $1 AND order_id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?
+        .ok_or(DeliveryError::NotFound("طلب التوصيل غير موجود."))?;
+        let _ = tx.commit().await;
+
+        let status: String = r.try_get("status").map_err(|_| DeliveryError::Database)?;
+        if status != "DELIVERED" {
+            return Err(DeliveryError::Conflict("لا يمكن إعادة إرسال الولاء إلا لطلب مكتمل التسليم."));
+        }
+        let already_emitted: Option<chrono::DateTime<Utc>> =
+            r.try_get("loyalty_emitted_at").ok().flatten();
+        if already_emitted.is_some() {
+            return Ok(true);
+        }
+
+        let assignment_id: Uuid = r.try_get("id").map_err(|_| DeliveryError::Database)?;
+        let subtotal: i64 = r.try_get("order_subtotal_minor").map_err(|_| DeliveryError::Database)?;
+        let fee: i64 = r.try_get("delivery_fee_minor").map_err(|_| DeliveryError::Database)?;
+        let customer_id: Option<Uuid> = r.try_get("customer_id").ok().flatten();
+        let customer_phone: Option<String> = r.try_get("customer_phone").ok().flatten();
+        let loyalty_idem: Uuid = r
+            .try_get::<Option<Uuid>, _>("loyalty_idempotency_key")
+            .ok()
+            .flatten()
+            .unwrap_or_else(Uuid::new_v4);
+
+        let ev = OrderDeliveredLoyaltyEvent {
+            event_id: Uuid::new_v4(),
+            idempotency_key: loyalty_idem,
+            tenant_id: tenant_id.as_uuid(),
+            customer_id,
+            customer_phone,
+            order_id,
+            order_subtotal_minor: subtotal,
+            delivery_fee_minor: fee,
+            currency_minor_factor: 100,
+            occurred_at_epoch_ms: now.timestamp_millis(),
+        };
+
+        consumer
+            .handle_order_delivered(ev)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+
+        let mut mark_tx = db::begin_tenant_tx(&self.pool, tenant_id)
+            .await
+            .map_err(|_| DeliveryError::Database)?;
+        sqlx::query(
+            "UPDATE delivery_assignments SET loyalty_emitted_at = NOW(), loyalty_idempotency_key = COALESCE(loyalty_idempotency_key, $1), updated_at = NOW() \
+             WHERE tenant_id = $2 AND id = $3",
+        )
+        .bind(loyalty_idem)
+        .bind(tenant_id.as_uuid())
+        .bind(assignment_id)
+        .execute(&mut *mark_tx)
+        .await
+        .map_err(|_| DeliveryError::Database)?;
+        mark_tx.commit().await.map_err(|_| DeliveryError::Database)?;
+        Ok(true)
     }
 }

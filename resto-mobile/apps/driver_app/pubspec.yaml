@@ -1,0 +1,26 @@
+name: resto_driver_app
+description: RestoERP Driver Flutter app (Arabic RTL) with atomic pickup lock, RQR1 pickup QR scanning, progressive privacy, and read-only custody/settlements.
+version: 0.1.0+1
+publish_to: none
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  resto_core_client:
+    path: ../../packages/resto_core_client
+  mobile_scanner: ^6.0.2
+  url_launcher: ^6.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

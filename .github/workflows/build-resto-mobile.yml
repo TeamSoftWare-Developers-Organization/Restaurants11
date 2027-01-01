@@ -1,0 +1,39 @@
+name: Build & Test Resto Mobile (Flutter)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "resto-mobile/**"
+      - ".github/workflows/build-resto-mobile.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "resto-mobile/**"
+      - ".github/workflows/build-resto-mobile.yml"
+  workflow_dispatch:
+
+jobs:
+  analyze-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Analyze & test resto_core_client
+        working-directory: resto-mobile/packages/resto_core_client
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Analyze & test driver_app
+        working-directory: resto-mobile/apps/driver_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test

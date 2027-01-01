@@ -89,3 +89,13 @@ restaurant-frontend/src-tauri/binaries/
 src-tauri/binaries/
 restaurant-frontend/src-tauri/resources/
 src-tauri/resources/
+
+# Flutter / Dart (resto-mobile)
+resto-mobile/**/build/
+resto-mobile/**/.dart_tool/
+resto-mobile/**/.flutter-plugins
+resto-mobile/**/.flutter-plugins-dependencies
+resto-mobile/**/google-services.json
+resto-mobile/**/GoogleService-Info.plist
+resto-mobile/**/android/local.properties
+resto-mobile/**/GeneratedPluginRegistrant.java
