@@ -28,3 +28,16 @@ cargo test --workspace
 TEST_DATABASE_URL="postgresql://resto_app_rw:PASS@127.0.0.1:5432/restoerp" \
   cargo test --workspace -- --ignored
 ```
+
+## خادم Tonic gRPC + mTLS (المهمة #13)
+- العقد: `proto/resto/v1/sync_and_streams.proto` (`OrderSyncService`, `KitchenStreamService`, `DriverDispatchStreamService`).
+- الهجرة: `migrations/0003_offline_sync_outbox.sql` (`synced_offline_orders`, `device_sync_heads` مع `FORCE RLS`).
+- **التكامل مع NGinx:**
+  - **الموصى به (mTLS من الطرف إلى الطرف):** استخدم `stream { proxy_pass ...; }` (TLS Passthrough) في NGinx لتصل شهادة العميل الموقّعة من `step-ca` مباشرةً إلى Tonic.
+  - **بديل داخلي خلف Headscale:** إنهاء TLS عند NGinx محصوراً بعناوين VPN الخاصة فقط مع توثيق الثقة المتبادلة.
+- **توليد شهادات اختبار محلية بـ OpenSSL:**
+  ```bash
+  openssl req -x509 -newkey ed25519 -nodes -keyout ca.key -out ca.crt -subj "/CN=RestoDevCA" -days 365
+  openssl req -newkey ed25519 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 90
+  ```

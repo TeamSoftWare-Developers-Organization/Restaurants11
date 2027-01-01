@@ -67,8 +67,9 @@ async fn main() {
     };
 
     let bind_addr = config.bind_addr;
+    let grpc_cfg = config.grpc.clone();
     let state = AppState::new(pool, config, openbao);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -78,10 +79,35 @@ async fn main() {
         }
     };
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server exited with error");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut http_rx = shutdown_rx.clone();
+    let http_fut = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = http_rx.changed().await;
+    });
+
+    if let Some(grpc_cfg) = grpc_cfg {
+        tracing::info!(grpc_bind_addr = %grpc_cfg.bind_addr, "starting Tonic gRPC server");
+        let hub = resto_server::grpc::EventHub::default();
+        let mut grpc_rx = shutdown_rx;
+        let grpc_fut = resto_server::grpc::serve_grpc(grpc_cfg, state, hub, async move {
+            let _ = grpc_rx.changed().await;
+        });
+
+        let (http_res, grpc_res) = tokio::join!(http_fut, grpc_fut);
+        if let Err(err) = http_res {
+            tracing::error!(reason = %err, "HTTP server exited with error");
+        }
+        if let Err(err) = grpc_res {
+            tracing::error!(reason = %err, "gRPC server exited with error");
+        }
+    } else {
+        http_fut.await.expect("server exited with error");
+    }
 
     tracing::info!("resto-cloud server shut down gracefully");
 }

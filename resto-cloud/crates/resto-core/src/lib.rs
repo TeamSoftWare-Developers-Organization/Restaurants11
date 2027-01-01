@@ -1,4 +1,5 @@
 pub mod license;
+pub mod sync_hash;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

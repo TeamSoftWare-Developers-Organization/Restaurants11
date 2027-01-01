@@ -2,6 +2,7 @@ use std::env;
 use std::fmt;
 use std::net::SocketAddr;
 
+use crate::grpc::GrpcConfig;
 use crate::openbao::OpenBaoConfig;
 
 #[derive(Clone)]
@@ -16,6 +17,7 @@ pub struct AppConfig {
     pub superdev_master_passcode: Option<String>,
     pub cors_allowed_origins: Vec<String>,
     pub openbao: Option<OpenBaoConfig>,
+    pub grpc: Option<GrpcConfig>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -36,6 +38,7 @@ impl fmt::Debug for AppConfig {
             )
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("openbao", &self.openbao)
+            .field("grpc", &self.grpc)
             .finish()
     }
 }
@@ -104,6 +107,7 @@ impl AppConfig {
             .collect();
 
         let openbao = OpenBaoConfig::from_env(&run_env)?;
+        let grpc = GrpcConfig::from_env(&run_env)?;
 
         Ok(Self {
             run_env,
@@ -116,6 +120,7 @@ impl AppConfig {
             superdev_master_passcode,
             cors_allowed_origins,
             openbao,
+            grpc,
         })
     }
 }
@@ -142,6 +147,7 @@ mod tests {
                 secret_id: "secret-id".to_string(),
                 transit_key: "restoerp-license".to_string(),
             }),
+            grpc: None,
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("supersecret"));

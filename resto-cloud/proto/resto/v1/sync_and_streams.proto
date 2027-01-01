@@ -1,0 +1,104 @@
+syntax = "proto3";
+
+package resto.v1;
+
+// حالة كل فاتورة بعد فحص idempotency وسلسلة التجزئة
+enum OfflineOrderSyncStatus {
+  OFFLINE_ORDER_SYNC_STATUS_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  DUPLICATE_IGNORED = 2;
+  REJECTED_HASH_CHAIN_BROKEN = 3;
+  REJECTED_INVALID = 4;
+}
+
+message OfflineOrderItem {
+  string idempotency_key = 1;
+  int64 local_seq = 2;
+  string canonical_payload_json = 3;
+  string payload_sha256 = 4;
+  string prev_hash = 5;
+  string entry_hash = 6;
+  string invoice_number = 7;
+  // نص عشري دقيق لتفادي فقدان دقة الفاصلة العائمة
+  string total_amount_decimal = 8;
+  int64 created_at_epoch_ms = 9;
+}
+
+message SyncOfflineOrdersRequest {
+  string tenant_id = 1;
+  string device_id = 2;
+  repeated OfflineOrderItem orders = 3;
+}
+
+message OfflineOrderSyncResult {
+  string idempotency_key = 1;
+  int64 local_seq = 2;
+  OfflineOrderSyncStatus status = 3;
+  string reason = 4;
+}
+
+message SyncOfflineOrdersResponse {
+  repeated OfflineOrderSyncResult results = 1;
+  int64 last_accepted_seq = 2;
+  string last_entry_hash = 3;
+}
+
+service OrderSyncService {
+  rpc SyncOfflineOrders(SyncOfflineOrdersRequest) returns (SyncOfflineOrdersResponse);
+}
+
+enum KitchenOrderStatus {
+  KITCHEN_ORDER_STATUS_UNSPECIFIED = 0;
+  NEW = 1;
+  PREPARING = 2;
+  READY = 3;
+  CANCELLED = 4;
+}
+
+message StreamKitchenOrdersRequest {
+  string tenant_id = 1;
+  string branch_id = 2;
+}
+
+message KitchenOrderEvent {
+  string tenant_id = 1;
+  string branch_id = 2;
+  string order_ref = 3;
+  KitchenOrderStatus status = 4;
+  string summary = 5;
+  int64 event_epoch_ms = 6;
+}
+
+service KitchenStreamService {
+  rpc StreamKitchenOrders(StreamKitchenOrdersRequest) returns (stream KitchenOrderEvent);
+}
+
+enum DriverDispatchEventType {
+  DRIVER_DISPATCH_EVENT_TYPE_UNSPECIFIED = 0;
+  ORDER_READY = 1;
+  ORDER_LOCKED = 2;
+  ORDER_PICKED_UP = 3;
+  ORDER_CANCELLED = 4;
+}
+
+message StreamDriverDispatchesRequest {
+  string tenant_id = 1;
+  string driver_id = 2;
+}
+
+// شرط خصوصية صارم: في ORDER_READY لا يتم إرسال هاتف الزبون أو عنوانه الكامل أو lat/lng.
+message DriverDispatchEvent {
+  string tenant_id = 1;
+  string driver_id = 2;
+  DriverDispatchEventType event_type = 3;
+  string order_ref = 4;
+  string branch_name = 5;
+  string approx_area = 6;
+  string approx_distance_km = 7;
+  string delivery_fee_decimal = 8;
+  int64 event_epoch_ms = 9;
+}
+
+service DriverDispatchStreamService {
+  rpc StreamDriverDispatches(StreamDriverDispatchesRequest) returns (stream DriverDispatchEvent);
+}

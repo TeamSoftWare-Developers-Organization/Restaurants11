@@ -72,6 +72,7 @@ mod tests {
             superdev_master_passcode: None,
             cors_allowed_origins: vec![],
             openbao: None,
+            grpc: None,
         };
         let pool = create_pg_pool(&cfg).await.expect("connect test db");
 

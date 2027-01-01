@@ -237,12 +237,48 @@ impl MutationRoot {
         )
         .map_err(|_| GqlError::new("رمز التحديث غير صالح أو منتهي الصلاحية."))?;
 
+        // إبطال jti القديم فوراً عند التدوير
+        state.revocation.revoke(user.jti);
+
+        // إعادة قراءة is_active وrole وis_superdev من قاعدة البيانات إن كانت متاحة
+        let (mut role, mut is_superdev) = (user.role, user.is_superdev);
+        if let Some(pool) = state.pool.as_ref() {
+            let mut tx = db::begin_tenant_tx(pool, user.tenant_id)
+                .await
+                .map_err(|_| GqlError::new("تعذر التحقق من حالة الحساب."))?;
+            let row = sqlx::query(
+                "SELECT role, is_superdev, is_active FROM users WHERE id = $1 AND tenant_id = $2",
+            )
+            .bind(user.user_id)
+            .bind(user.tenant_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| GqlError::new("تعذر التحقق من حالة الحساب."))?;
+            let _ = tx.commit().await;
+
+            let Some(row) = row else {
+                return Err(GqlError::new("الحساب غير متاح."));
+            };
+            let is_active: bool = row
+                .try_get("is_active")
+                .map_err(|_| GqlError::new("خطأ داخلي."))?;
+            if !is_active {
+                return Err(GqlError::new("الحساب معطّل."));
+            }
+            role = row
+                .try_get("role")
+                .map_err(|_| GqlError::new("خطأ داخلي."))?;
+            is_superdev = row
+                .try_get("is_superdev")
+                .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        }
+
         let (access_token, new_refresh_token) = issue_token_pair(
             secret,
             user.user_id,
             user.tenant_id,
-            &user.role,
-            user.is_superdev,
+            &role,
+            is_superdev,
         )
         .map_err(|_| GqlError::new("تعذر تجديد رمز الدخول."))?;
 
@@ -252,8 +288,8 @@ impl MutationRoot {
             user: UserInfo {
                 user_id: user.user_id,
                 tenant_id: user.tenant_id.as_uuid(),
-                role: user.role,
-                is_superdev: user.is_superdev,
+                role,
+                is_superdev,
             },
         })
     }

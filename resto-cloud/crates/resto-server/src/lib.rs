@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod graphql;
+pub mod grpc;
 pub mod openbao;
 
 use std::sync::Arc;
@@ -191,6 +192,7 @@ mod tests {
                 superdev_master_passcode: None,
                 cors_allowed_origins: vec![],
                 openbao: None,
+                grpc: None,
             },
             None,
         )

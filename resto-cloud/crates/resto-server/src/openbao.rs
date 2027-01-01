@@ -221,6 +221,17 @@ impl OpenBaoClient {
         Ok((latest_key, version_map))
     }
 
+    /// قراءة خريطة جميع إصدارات المفاتيح العامة لدعم التحقق بعد تدوير المفتاح (`v1` -> `v2`).
+    pub async fn fetch_public_keys_map(&self) -> Result<BTreeMap<u64, String>, OpenBaoError> {
+        match self.fetch_public_keys_once().await {
+            Ok((_, map)) => Ok(map),
+            Err(OpenBaoError("auth_expired")) => {
+                self.fetch_public_keys_once().await.map(|(_, map)| map)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// قراءة المفتاح العام Ed25519 لآخر إصدار (`latest_version`) مع إعادة تسجيل دخول واحدة عند 401/403.
     pub async fn fetch_public_key_b64(&self) -> Result<String, OpenBaoError> {
         match self.fetch_public_keys_once().await {
