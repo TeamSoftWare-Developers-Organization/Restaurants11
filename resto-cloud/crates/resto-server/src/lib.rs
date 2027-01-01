@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod delivery;
 pub mod error;
 pub mod graphql;
 pub mod grpc;
@@ -29,6 +30,7 @@ use crate::auth::{verify_token, InMemoryRevocationStore, TokenRevocationStore, T
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::graphql::{build_schema, AppSchema};
+use crate::delivery::DeliveryService;
 use crate::ledger::AuditLedgerService;
 use crate::loyalty::LoyaltyService;
 use crate::openbao::OpenBaoClient;
@@ -48,6 +50,7 @@ pub struct AppState {
     pub subscriptions: Option<Arc<SubscriptionService>>,
     pub write_guard: Option<Arc<dyn SubscriptionWriteGuard>>,
     pub loyalty: Option<Arc<LoyaltyService>>,
+    pub delivery: Option<Arc<DeliveryService>>,
 }
 
 impl AppState {
@@ -65,6 +68,7 @@ impl AppState {
             subscriptions: None,
             write_guard: None,
             loyalty: None,
+            delivery: None,
         }
     }
 }
@@ -442,9 +446,27 @@ mod tests {
         for q in [
             r#"{ customerLoyaltyAccount(phone: "0911234567") { id } }"#,
             r#"{ loyaltyTransactions(accountId: "00000000-0000-0000-0000-000000000001") { id } }"#,
+            r#"mutation { releaseDeliveryLock(orderId: "00000000-0000-0000-0000-000000000001", reason: "x") }"#,
+            r#"mutation { settleDriverCustody(driverId: "00000000-0000-0000-0000-000000000001", custodyItemIds: ["00000000-0000-0000-0000-000000000002"], actualCashReceived: "10.00", settlementMode: "GROSS_COD", treasuryReceiptNo: "RCP-1") { id } }"#,
         ] {
             let resp = schema.execute(GqlRequest::new(q).data(driver.clone())).await;
             assert!(!resp.errors.is_empty(), "driver must be denied on {q}");
+        }
+
+        // 4) CASHIER ممنوع من claimDeliveryOrder وupsertLoyaltyProgram
+        let cashier = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            tenant_id: TenantId::new_v4(),
+            role: "CASHIER".to_string(),
+            is_superdev: false,
+            jti: Uuid::new_v4(),
+        };
+        for q in [
+            r#"mutation { claimDeliveryOrder(orderId: "00000000-0000-0000-0000-000000000001") { orderId } }"#,
+            r#"mutation { upsertLoyaltyProgram(isActive: true, pointsPerCurrencyUnit: 1, pointRedemptionValueMinor: 10, earnOnDeliveryFee: false, minRedeemPoints: 100, maxRedeemPercent: 50, maxPointsPerOrder: 10000, maxManualAdjustmentAbs: 5000, silverThreshold: 500, goldThreshold: 2000, platinumThreshold: 5000) { isActive } }"#,
+        ] {
+            let resp = schema.execute(GqlRequest::new(q).data(cashier.clone())).await;
+            assert!(!resp.errors.is_empty(), "cashier must be denied on {q}");
         }
     }
 }

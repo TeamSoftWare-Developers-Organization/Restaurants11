@@ -92,11 +92,20 @@ async fn main() {
             ledger.clone(),
         ))
     });
+    let delivery = pool.as_ref().map(|p| {
+        Arc::new(resto_server::delivery::DeliveryService::new(
+            p.clone(),
+            None,
+            ledger.clone(),
+            None,
+        ))
+    });
     let mut state = AppState::new(pool, config, openbao);
     state.ledger = ledger;
     state.subscriptions = subscriptions;
     state.write_guard = write_guard;
     state.loyalty = loyalty;
+    state.delivery = delivery;
     let app = build_router(state.clone());
 
     let listener = match TcpListener::bind(bind_addr).await {

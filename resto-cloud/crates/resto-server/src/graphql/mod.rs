@@ -162,6 +162,47 @@ pub struct OrderDeliveredLoyaltyInput {
     pub occurred_at_epoch_ms: i64,
 }
 
+#[derive(SimpleObject)]
+pub struct RedactedDispatchOut {
+    pub order_id: Uuid,
+    pub branch_name: String,
+    pub area_label: String,
+    pub estimated_distance_m: Option<i32>,
+    pub delivery_fee_minor: i64,
+    pub payment_mode: String,
+}
+
+#[derive(SimpleObject)]
+pub struct ActiveDeliveryOut {
+    pub order_id: Uuid,
+    pub invoice_number: String,
+    pub status: String,
+    pub branch_name: String,
+    pub area_label: String,
+    pub payment_mode: String,
+    pub order_total_minor: i64,
+    pub delivery_fee_minor: i64,
+    pub customer_name: Option<String>,
+    pub customer_phone: Option<String>,
+    pub customer_address_full: Option<String>,
+    pub customer_lat: Option<String>,
+    pub customer_lng: Option<String>,
+}
+
+#[derive(SimpleObject)]
+pub struct DriverSettlementOut {
+    pub id: Uuid,
+    pub driver_id: Uuid,
+    pub settlement_mode: String,
+    pub item_count: i32,
+    pub expected_cash_handover_minor: i64,
+    pub actual_cash_received_minor: i64,
+    pub total_commission_minor: i64,
+    pub driver_payout_due_minor: i64,
+    pub variance_minor: i64,
+    pub treasury_receipt_no: String,
+}
+
 #[derive(InputObject)]
 pub struct IssueLicenseInput {
     pub machine_id: String,
@@ -546,6 +587,39 @@ impl QueryRoot {
             })
             .collect())
     }
+
+    async fn available_delivery_dispatches(
+        &self,
+        ctx: &Context<'_>,
+    ) -> GqlResult<Vec<RedactedDispatchOut>> {
+        let user = require_user(ctx)?;
+        let allowed = user.is_superdev
+            || user.role.eq_ignore_ascii_case("MANAGER")
+            || user.role.eq_ignore_ascii_case("DRIVER");
+        if !allowed {
+            return Err(GqlError::new("الوصول مرفوض."));
+        }
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let list = svc
+            .list_available_dispatches(user.tenant_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(list
+            .into_iter()
+            .map(|d| RedactedDispatchOut {
+                order_id: d.order_id,
+                branch_name: d.branch_name,
+                area_label: d.area_label,
+                estimated_distance_m: d.estimated_distance_m,
+                delivery_fee_minor: d.delivery_fee_minor,
+                payment_mode: d.payment_mode,
+            })
+            .collect())
+    }
 }
 
 pub struct MutationRoot;
@@ -911,6 +985,236 @@ impl MutationRoot {
         svc.superdev_sweep_due_subscriptions(chrono::Utc::now())
             .await
             .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_loyalty_program(
+        &self,
+        ctx: &Context<'_>,
+        is_active: bool,
+        points_per_currency_unit: i32,
+        point_redemption_value_minor: i64,
+        earn_on_delivery_fee: bool,
+        min_redeem_points: i64,
+        max_redeem_percent: i32,
+        max_points_per_order: i64,
+        max_manual_adjustment_abs: i64,
+        silver_threshold: i64,
+        gold_threshold: i64,
+        platinum_threshold: i64,
+    ) -> GqlResult<LoyaltyProgramOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .loyalty
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الولاء غير متاحة."))?;
+        let dto = crate::loyalty::LoyaltyProgramDto {
+            tenant_id: user.tenant_id.as_uuid(),
+            is_active,
+            points_per_currency_unit,
+            point_redemption_value_minor,
+            earn_on_delivery_fee,
+            min_redeem_points,
+            max_redeem_percent,
+            max_points_per_order,
+            max_manual_adjustment_abs,
+            silver_threshold,
+            gold_threshold,
+            platinum_threshold,
+        };
+        let p = svc
+            .upsert_program(user.tenant_id, &dto)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(LoyaltyProgramOut {
+            tenant_id: p.tenant_id,
+            is_active: p.is_active,
+            points_per_currency_unit: p.points_per_currency_unit,
+            point_redemption_value_minor: p.point_redemption_value_minor,
+            earn_on_delivery_fee: p.earn_on_delivery_fee,
+            min_redeem_points: p.min_redeem_points,
+            max_redeem_percent: p.max_redeem_percent,
+            max_points_per_order: p.max_points_per_order,
+            max_manual_adjustment_abs: p.max_manual_adjustment_abs,
+            silver_threshold: p.silver_threshold,
+            gold_threshold: p.gold_threshold,
+            platinum_threshold: p.platinum_threshold,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_driver(
+        &self,
+        ctx: &Context<'_>,
+        user_id: Uuid,
+        full_name: String,
+        phone: String,
+        vehicle_type: String,
+        commission_type: String,
+        commission_value: i64,
+        is_available: bool,
+        is_active: bool,
+    ) -> GqlResult<Uuid> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        svc.upsert_driver(
+            user.tenant_id,
+            user_id,
+            &full_name,
+            &phone,
+            &vehicle_type,
+            &commission_type,
+            commission_value,
+            is_available,
+            is_active,
+        )
+        .await
+        .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn claim_delivery_order(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+    ) -> GqlResult<ActiveDeliveryOut> {
+        let user = require_user(ctx)?;
+        if !user.role.eq_ignore_ascii_case("DRIVER") {
+            return Err(GqlError::new("الوصول مرفوض: قبول الطلب متاح للسائقين فقط."));
+        }
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let d = svc
+            .claim_delivery_order(user.tenant_id, user.user_id, order_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(ActiveDeliveryOut {
+            order_id: d.order_id,
+            invoice_number: d.invoice_number,
+            status: d.status,
+            branch_name: d.branch_name,
+            area_label: d.area_label,
+            payment_mode: d.payment_mode,
+            order_total_minor: d.order_total_minor,
+            delivery_fee_minor: d.delivery_fee_minor,
+            customer_name: d.customer_name,
+            customer_phone: d.customer_phone,
+            customer_address_full: d.customer_address_full,
+            customer_lat: d.customer_lat,
+            customer_lng: d.customer_lng,
+        })
+    }
+
+    async fn release_delivery_lock(
+        &self,
+        ctx: &Context<'_>,
+        order_id: Uuid,
+        reason: String,
+    ) -> GqlResult<bool> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        svc.release_delivery_lock(user.tenant_id, order_id, &reason)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_driver_custody(
+        &self,
+        ctx: &Context<'_>,
+        driver_id: Uuid,
+        custody_item_ids: Vec<Uuid>,
+        actual_cash_received: String,
+        settlement_mode: String,
+        treasury_receipt_no: String,
+        note: Option<String>,
+    ) -> GqlResult<DriverSettlementOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
+        let svc = state
+            .delivery
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة التوصيل غير متاحة."))?;
+        let mode = if settlement_mode.trim().eq_ignore_ascii_case("NET_AFTER_COMMISSION") {
+            resto_core::delivery::CustodySettlementMode::NetAfterCommission
+        } else {
+            resto_core::delivery::CustodySettlementMode::GrossCod
+        };
+        let s = svc
+            .settle_driver_custody(
+                user.tenant_id,
+                user.user_id,
+                driver_id,
+                &custody_item_ids,
+                &actual_cash_received,
+                mode,
+                &treasury_receipt_no,
+                note.as_deref(),
+            )
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(DriverSettlementOut {
+            id: s.id,
+            driver_id: s.driver_id,
+            settlement_mode: s.settlement_mode,
+            item_count: s.item_count,
+            expected_cash_handover_minor: s.expected_cash_handover_minor,
+            actual_cash_received_minor: s.actual_cash_received_minor,
+            total_commission_minor: s.total_commission_minor,
+            driver_payout_due_minor: s.driver_payout_due_minor,
+            variance_minor: s.variance_minor,
+            treasury_receipt_no: s.treasury_receipt_no,
+        })
     }
 
     async fn register_loyalty_customer(
