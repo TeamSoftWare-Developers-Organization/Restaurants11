@@ -154,19 +154,32 @@ bool verifyCertificatePin({
   return matched;
 }
 
-/// ينشئ `http.Client` محصّناً بـ `SecurityContext(withTrustedRoots: false)`
-/// و`badCertificateCallback` يتحقق من DER SHA-256 pin.
+/// ينشئ `http.Client` محصّناً باستخدام `SecurityContext(withTrustedRoots: false)`:
+/// - **مسار 1 (مُفضَّل لـ Cloudflare / step-ca):** تمرير [trustedCaPemBytes]
+///   لتثبيت الشهادة الوسيطة أو الجذرية (Intermediate / Root CA PEM) عبر
+///   `setTrustedCertificatesBytes(...)` دون الاعتماد على `badCertificateCallback`.
+/// - **مسار 2 (تثبيت الشهادة الطرفية Leaf فقط):** لأن `badCertificateCallback`
+///   في `dart:io` لا يستقبل إلا الشهادة الطرفية للخادم، تُقارَن بصمة `SHA-256(cert.der)`
+///   بزمن ثابت ضد بصمتَي الإنتاج (نشطة + احتياطية).
 http.Client createPinnedHttpClient(
   SslPinningConfig config, {
+  List<int>? trustedCaPemBytes,
   Duration timeout = const Duration(seconds: 15),
 }) {
   if (!config.enabled) {
     return http.Client();
   }
+
+  final context = SecurityContext(withTrustedRoots: false);
+  if (trustedCaPemBytes != null && trustedCaPemBytes.isNotEmpty) {
+    context.setTrustedCertificatesBytes(trustedCaPemBytes);
+    final ioHttp = HttpClient(context: context)..connectionTimeout = timeout;
+    return IOClient(ioHttp);
+  }
+
   final allowedPins = config.validatedPinsOrThrow();
   final allowedHost = config.allowedHost.trim().toLowerCase();
 
-  final context = SecurityContext(withTrustedRoots: false);
   final ioHttp = HttpClient(context: context)
     ..connectionTimeout = timeout
     ..badCertificateCallback = (X509Certificate cert, String host, int port) {

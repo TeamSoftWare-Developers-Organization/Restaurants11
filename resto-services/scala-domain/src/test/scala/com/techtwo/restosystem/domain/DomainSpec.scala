@@ -93,3 +93,19 @@ class DomainSpec extends AnyFunSuite:
       val leaves = (0 until n).map(i => LedgerCrypto.sha256Hex(s"leaf-$i".getBytes(StandardCharsets.UTF_8))).toList
       assert(LedgerCrypto.computeMerkleRoot(leaves).toOption.exists(_.length == 64))
   }
+
+  test("LedgerCrypto matches shared docs/test-vectors/ledger_v1.json") {
+    val path = java.nio.file.Paths.get("..", "..", "docs", "test-vectors", "ledger_v1.json")
+    if java.nio.file.Files.exists(path) then
+      val raw = java.nio.file.Files.readString(path, StandardCharsets.UTF_8)
+      val (_, entry) = LedgerCrypto.computeEntryHash(
+        "550e8400-e29b-41d4-a716-446655440000",
+        1L,
+        "OFFLINE_ORDER",
+        "11111111-1111-1111-1111-111111111111",
+        """{"total":"12.50"}""",
+        LedgerCrypto.GenesisPrevHash,
+        1735747200000L
+      )
+      assert(raw.contains(entry), "shared ledger_v1.json must contain matching Scala entry_hash")
+  }

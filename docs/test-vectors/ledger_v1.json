@@ -1,0 +1,50 @@
+{
+  "version": "ledger_v1",
+  "entry_hash_vector": {
+    "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+    "seq_no": 1,
+    "entity_type": "OFFLINE_ORDER",
+    "entity_id": "11111111-1111-1111-1111-111111111111",
+    "payload_canonical_json": "{\"total\":\"12.50\"}",
+    "prev_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "entry_epoch_ms": 1735747200000,
+    "expected_payload_sha256": "28d7f705664427a5f0adb777f691cf8d26baf05a2364aff12b6fa8f7f8a9e591",
+    "expected_entry_hash": "2f5a617f62c1a47491ead547fa4c887016e2d2988215d97c2ce25f15f8fdbd79"
+  },
+  "merkle_root_vectors": [
+    {
+      "leaves": [],
+      "expected_root": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "leaves": [
+        "d2dbf006f96dd05044a8f63d8f118f23925ba4cc5750f8b6c8e287fd506c8188"
+      ],
+      "expected_root": "3f16c0c2cd28088814f15c300b46158e83203cde690169a74602ca926fa2a8bc"
+    },
+    {
+      "leaves": [
+        "d2dbf006f96dd05044a8f63d8f118f23925ba4cc5750f8b6c8e287fd506c8188",
+        "4140bf0e8569ed03ec838871ff2f190e9b3ea86bc083d7e9901049f75f00e855"
+      ],
+      "expected_root": "d3b4dcb90fabca433a71833cdc3f15c8827a424cf3f138675bccd1fca5b5bc76"
+    },
+    {
+      "leaves": [
+        "d2dbf006f96dd05044a8f63d8f118f23925ba4cc5750f8b6c8e287fd506c8188",
+        "4140bf0e8569ed03ec838871ff2f190e9b3ea86bc083d7e9901049f75f00e855",
+        "649837ddcb7e1967086d7d35aaef7b975c513815d96fc6e70015e93a2bfe0f9a"
+      ],
+      "expected_root": "774feac73980382a0a591d726d73b7324ff2f9e4ddd5d150cb45eb999f7d23b3"
+    },
+    {
+      "leaves": [
+        "d2dbf006f96dd05044a8f63d8f118f23925ba4cc5750f8b6c8e287fd506c8188",
+        "4140bf0e8569ed03ec838871ff2f190e9b3ea86bc083d7e9901049f75f00e855",
+        "649837ddcb7e1967086d7d35aaef7b975c513815d96fc6e70015e93a2bfe0f9a",
+        "9fde56c376760bd399b82eb8569229a2dff19219411ac71154dfeab2cf502454"
+      ],
+      "expected_root": "3c83971924586eff51ef0248eb89b444439bad1cf54802638da4b099b91a8f6f"
+    }
+  ]
+}
