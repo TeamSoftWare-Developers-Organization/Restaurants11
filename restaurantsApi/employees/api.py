@@ -1,16 +1,39 @@
 # employees/api.py
 
 from ninja import Router, Schema, File, UploadedFile
+from ninja.errors import HttpError
+from ninja_jwt.authentication import JWTAuth
 from typing import List, Optional
 from .models import Employee
 from .services.fingerprint_ml import extract_fingerprint_embedding
 from django.contrib.auth.models import User
+from django.core.exceptions import ObjectDoesNotExist
 from django.shortcuts import get_object_or_404
 from django.db import transaction
 from django.utils import timezone
 
 # إنشاء موجه (Router) خاص بتطبيق employees
 employee_router = Router(tags=["الموظفون"])
+
+
+def _require_manager(request) -> None:
+    """التحقق الصارم من صلاحية المدير أو المطور الفائق (401 دون توكن، 403 لغير المدير)."""
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False) or not getattr(user, "is_active", False):
+        raise HttpError(401, "غير مصرح: يرجى تسجيل الدخول أولاً.")
+
+    try:
+        emp = user.employee_profile
+    except (AttributeError, ObjectDoesNotExist):
+        emp = None
+
+    perms = (emp.permissions or {}) if emp else {}
+    is_mgr = bool(
+        user.is_superuser
+        or (emp and (emp.role == "manager" or perms.get("is_superdev") is True))
+    )
+    if not is_mgr:
+        raise HttpError(403, "غير مصرح: إدارة الموظفين متاحة للمديرين فقط.")
 
 # 1. تعريف المخططات (Schemas) لمدخلات ومخرجات البيانات
 # Schema لإدخال بيانات موظف جديد (لا يشمل id، وتوقع كلمة مرور نصية)
@@ -112,19 +135,21 @@ class EmployeeOut(Schema):
 
 # 2. تعريف نقاط نهاية API
 
-@employee_router.get("/", response=List[EmployeeOut])
+@employee_router.get("/", response=List[EmployeeOut], auth=JWTAuth())
 def list_employees(request):
     """
-    جلب قائمة بجميع الموظفين.
+    جلب قائمة بجميع الموظفين (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employees = Employee.objects.all()
     return employees
 
-@employee_router.post("/", response={200: EmployeeOut, 400: dict})
+@employee_router.post("/", response={200: EmployeeOut, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def create_employee(request, employee_data: EmployeeIn):
     """
-    إنشاء موظف جديد.
+    إنشاء موظف جديد (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     try:
         with transaction.atomic():
             if User.objects.filter(username=employee_data.username).exists():
@@ -156,11 +181,12 @@ def create_employee(request, employee_data: EmployeeIn):
     except Exception as e:
         return 400, {"message": str(e)}
 
-@employee_router.put("/{employee_id}/", response={200: EmployeeOut, 400: dict})
+@employee_router.put("/{employee_id}/", response={200: EmployeeOut, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def update_employee(request, employee_id: int, employee_data: EmployeeIn):
     """
-    تحديث بيانات موظف.
+    تحديث بيانات موظف (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employee = get_object_or_404(Employee, id=employee_id)
     try:
         with transaction.atomic():
@@ -193,11 +219,12 @@ def update_employee(request, employee_id: int, employee_data: EmployeeIn):
     except Exception as e:
         return 400, {"message": str(e)}
 
-@employee_router.put("/{employee_id}/permissions/", response={200: EmployeeOut, 400: dict})
+@employee_router.put("/{employee_id}/permissions/", response={200: EmployeeOut, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def update_employee_permissions(request, employee_id: int, data: EmployeePermissionsIn):
     """
-    تحديث صلاحيات الموظف بشكل منفصل.
+    تحديث صلاحيات الموظف بشكل منفصل (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employee = get_object_or_404(Employee, id=employee_id)
     try:
         employee.permissions = data.permissions
@@ -206,11 +233,12 @@ def update_employee_permissions(request, employee_id: int, data: EmployeePermiss
     except Exception as e:
         return 400, {"message": str(e)}
 
-@employee_router.delete("/{employee_id}/")
+@employee_router.delete("/{employee_id}/", auth=JWTAuth())
 def delete_employee(request, employee_id: int):
     """
-    حذف موظف.
+    حذف موظف (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employee = get_object_or_404(Employee, id=employee_id)
     if employee.user:
         user = employee.user
@@ -220,11 +248,12 @@ def delete_employee(request, employee_id: int):
         employee.delete()
     return {"success": True}
 
-@employee_router.post("/{employee_id}/enroll-fingerprint/", response={200: dict, 400: dict})
+@employee_router.post("/{employee_id}/enroll-fingerprint/", response={200: dict, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def enroll_fingerprint(request, employee_id: int, file: UploadedFile = File(...)):
     """
-    تسجيل أو تحديث بصمة الموظف بواسطة استخراج ميزات TensorFlow وحفظ المتجه.
+    تسجيل أو تحديث بصمة الموظف بواسطة استخراج ميزات TensorFlow وحفظ المتجه (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employee = get_object_or_404(Employee, id=employee_id)
     try:
         image_bytes = file.read()
@@ -248,12 +277,13 @@ class BiometricEnrollIn(Schema):
     device_info: Optional[str] = None
     template_data: Optional[dict] = None
 
-@employee_router.post("/{employee_id}/enroll-biometric/", response={200: dict, 400: dict})
+@employee_router.post("/{employee_id}/enroll-biometric/", response={200: dict, 400: dict, 401: dict, 403: dict}, auth=JWTAuth())
 def enroll_biometric(request, employee_id: int, data: BiometricEnrollIn):
     """
     تسجيل بصمة الإصبع البيومترية للموظف عبر الهواتف الذكية (WebAuthn/TouchID/Android)
-    أو أجهزة البصمة وقارئات USB المخصصة دون الحاجة لرفع صور.
+    أو أجهزة البصمة وقارئات USB المخصصة دون الحاجة لرفع صور (محمي بصلاحيات المدير).
     """
+    _require_manager(request)
     employee = get_object_or_404(Employee, id=employee_id)
     try:
         biometric_payload = {

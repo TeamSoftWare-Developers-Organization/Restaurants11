@@ -53,6 +53,8 @@ yarn-error.log*
 .env.development.local
 .env.test.local
 .env.production.local
+.secret_key
+*.secret_key
 
 # IDEs
 .idea/

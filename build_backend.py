@@ -86,7 +86,7 @@ def prepare_staging_backend():
                 )
             )
 
-    for fname in ["manage.py", ".env", "server.py", "init_db.py", "build_version.json"]:
+    for fname in ["manage.py", "server.py", "init_db.py", "build_version.json"]:
         src_file = BACKEND_DIR / fname
         if src_file.exists():
             shutil.copy2(src_file, staging_dir / fname)

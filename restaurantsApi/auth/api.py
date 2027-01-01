@@ -1,7 +1,6 @@
 # auth/api.py
 
 from ninja import Router, Schema
-from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, logout
 from django.db import IntegrityError, transaction
 from django.db.models import Q
@@ -12,6 +11,7 @@ from ninja_jwt.tokens import RefreshToken
 
 from employees.models import Employee
 from employees.api import EmployeeOut
+from core.license_service import LICENSE_TENANT_ID
 
 User = get_user_model()
 
@@ -74,17 +74,35 @@ def _bootstrap_initial_admin(identifier: str, password: str):
             return None
 
 
+def _get_current_tenant_id() -> str:
+    """إرجاع معرف النطاق (tenant_id) الموثوق من الخادم أو سجل الترخيص (وليس من جسم الطلب)."""
+    if LICENSE_TENANT_ID:
+        return LICENSE_TENANT_ID
+    try:
+        from core.models import SystemLicense
+
+        lic = SystemLicense.objects.order_by("id").first()
+        if lic and getattr(lic, "tenant_id", None):
+            return str(lic.tenant_id).strip() or "default"
+    except Exception:
+        pass
+    return "default"
+
+
 def _get_manager_or_error(request: HttpRequest):
     """التحقق من أن طالب العملية مصادق عليه ويمتلك صلاحية مدير"""
-    user = getattr(request, "user", None)
-    match getattr(user, "is_authenticated", False):
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    match bool(user and getattr(user, "is_authenticated", False)):
         case False:
             return None, (401, {"message": "غير مصرح لك بالوصول. يرجى تسجيل الدخول."})
+
+    if not getattr(user, "is_active", False):
+        return None, (401, {"message": "الحساب معطّل."})
 
     employee = Employee.objects.filter(user=user).first()
     is_allowed = bool(
         user.is_superuser
-        or (employee and (employee.role == "manager" or (employee.permissions or {}).get("is_superdev")))
+        or (employee and (employee.role == "manager" or (employee.permissions or {}).get("is_superdev") is True))
     )
 
     match is_allowed:
@@ -118,20 +136,19 @@ def login_user(request: HttpRequest, data: LoginIn):
         case None:
             return 401, {"message": "بيانات الدخول غير صحيحة."}
 
-    authenticated_user = authenticate(username=user.username, password=data.password)
+    if not getattr(user, "is_active", False):
+        return 401, {"message": "هذا الحساب معطّل. يرجى التواصل مع إدارة النظام."}
 
-    # السماح بكلمة المرور الافتراضية فقط في وضع التطوير (DEBUG=True)
-    match (authenticated_user is None, getattr(settings, "DEBUG", False)):
-        case (True, True) if data.password == "Password@123" and user.is_superuser:
-            user.set_password(data.password)
-            user.save(update_fields=["password"])
-            authenticated_user = authenticate(username=user.username, password=data.password)
+    authenticated_user = authenticate(username=user.username, password=data.password)
 
     match authenticated_user:
         case None:
             return 401, {"message": "بيانات الدخول غير صحيحة. يرجى التأكد من كلمة المرور."}
         case valid_user:
+            if not getattr(valid_user, "is_active", False):
+                return 401, {"message": "هذا الحساب معطّل. يرجى التواصل مع إدارة النظام."}
             refresh = RefreshToken.for_user(valid_user)
+            refresh["tenant_id"] = _get_current_tenant_id()
             return {
                 "refresh": str(refresh),
                 "access": str(refresh.access_token),
@@ -141,7 +158,7 @@ def login_user(request: HttpRequest, data: LoginIn):
 @auth_router.get("/me/", response={200: AuthOut, 401: dict}, auth=JWTAuth())
 def get_me(request: HttpRequest):
     """جلب ملف الموظف المصادق عليه بواسطة JWT"""
-    user = request.user
+    user = getattr(request, "auth", None) or request.user
     employee_profile = Employee.objects.select_related("user").filter(user=user).first()
 
     match (employee_profile is not None, bool(user.is_superuser or user.is_staff)):

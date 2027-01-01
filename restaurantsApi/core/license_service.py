@@ -116,10 +116,37 @@ def _get_windows_machine_guid() -> Optional[str]:
             return None
 
 
+def _hash_machine_info(system_info: str) -> str:
+    machine_hash = hashlib.sha256(system_info.encode("utf-8")).hexdigest()[:16].upper()
+    return f"{machine_hash[:4]}-{machine_hash[4:8]}-{machine_hash[8:12]}-{machine_hash[12:16]}"
+
+
+def get_legacy_machine_ids() -> list[str]:
+    """
+    حساب معرفات الأجهزة القديمة المعتمدة على uuid.getnode() لدعم الترحيل العكسي المؤقت
+    تحت ALLOW_LEGACY_HMAC_KEYS فقط.
+    نقطة الإيقاف النهائي: تُوقف تلقائياً بمجرد ضبط ALLOW_LEGACY_HMAC_KEYS=false.
+    """
+    if not ALLOW_LEGACY_HMAC_KEYS:
+        return []
+    candidates: list[str] = []
+    try:
+        node = uuid.getnode()
+        is_random_mac = bool((node >> 40) & 1)
+        if not is_random_mac:
+            candidates.append(_hash_machine_info(f"{platform.node()}-{node}"))
+        candidates.append(_hash_machine_info(f"{platform.node()}-{platform.machine()}-{platform.processor()}"))
+    except Exception:
+        pass
+    # إزالة التكرارات مع الحفاظ على الترتيب
+    return list(dict.fromkeys(c.upper() for c in candidates if c))
+
+
 def get_or_create_machine_id() -> str:
     """
     توليد معرف عتادي ثابت ومستقر للجهاز.
-    يحافظ على معرّفات الأجهزة ذات عنوان MAC الحقيقي، ويعتمد على MachineGuid عند غياب عنوان MAC.
+    على Windows: يُعتمد HKLM\\SOFTWARE\\Microsoft\\Cryptography -> MachineGuid كمعرّف أساسي (KEY_READ | KEY_WOW64_64KEY).
+    على الأنظمة الأخرى: يُعتمد عنوان MAC الحقيقي أو معلومات المنصة.
     """
     match is_cloud_environment():
         case True:
@@ -127,20 +154,19 @@ def get_or_create_machine_id() -> str:
 
     try:
         win_guid = _get_windows_machine_guid()
+        if win_guid:
+            return _hash_machine_info(f"{win_guid}-{platform.node()}")
+
         node = uuid.getnode()
         # تجاهل العنوان العشوائي إذا فشل استخراج MAC حقيقي (Multicast bit == 1)
         is_random_mac = bool((node >> 40) & 1)
 
-        match (bool(win_guid), is_random_mac):
-            case (_, False):
-                system_info = f"{platform.node()}-{node}"
-            case (True, True):
-                system_info = f"{win_guid}-{platform.node()}"
-            case (False, True):
-                system_info = f"{platform.node()}-{platform.machine()}-{platform.processor()}"
+        if not is_random_mac:
+            system_info = f"{platform.node()}-{node}"
+        else:
+            system_info = f"{platform.node()}-{platform.machine()}-{platform.processor()}"
 
-        machine_hash = hashlib.sha256(system_info.encode("utf-8")).hexdigest()[:16].upper()
-        return f"{machine_hash[:4]}-{machine_hash[4:8]}-{machine_hash[8:12]}-{machine_hash[12:16]}"
+        return _hash_machine_info(system_info)
     except Exception:
         return "MACH-REST-2026-CORE"
 
@@ -326,6 +352,19 @@ class LicenseService:
 
                 case (False, False):
                     stored_m_id = (license_obj.machine_id or "").strip().upper()
+                    legacy_ids = get_legacy_machine_ids()
+                    matches_legacy_id = (
+                        ALLOW_LEGACY_HMAC_KEYS
+                        and stored_m_id in legacy_ids
+                        and bool(license_obj.is_activated)
+                        and license_obj.license_type == "LIFETIME"
+                        and not (license_obj.product_key or "").startswith("RS2.")
+                        and verify_product_key(stored_m_id, license_obj.product_key or "")
+                    )
+                    if matches_legacy_id:
+                        # ترحيل صامت للمعرف الأساسي فقط عند التحقق الموثق لعميل HMAC حالي
+                        return license_obj
+
                     hardware_changed = stored_m_id != current_m_id
                     invalid_lifetime_key = (
                         license_obj.is_activated

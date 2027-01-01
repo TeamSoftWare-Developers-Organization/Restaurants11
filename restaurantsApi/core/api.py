@@ -109,6 +109,13 @@ def is_superdev_user(user) -> bool:
     return uname in ALLOWED_SUPERDEV_USERNAMES or has_flag
 
 
+def _require_local_dev_mode() -> None:
+    """حصر مسارات التجربة وإعداد قاعدة البيانات التلقائي على بيئة التطوير المحلية فقط (RESTO_MODE=local_dev)."""
+    resto_mode = (os.environ.get("RESTO_MODE") or "").strip().lower()
+    if resto_mode != "local_dev":
+        raise HttpError(403, "تم تعطيل هذا المسار خارج بيئة التطوير المحلية (RESTO_MODE=local_dev).")
+
+
 def _require_superdev_device(request) -> None:
     """حارس موحد للتحقق من حساب المطور وجهازه المعتمد"""
     if getattr(sys, "frozen", False):
@@ -425,6 +432,7 @@ def activate_product_key(request, data: LicenseActivateIn):
 
 @license_router.post("/trial/start-15days/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def start_fifteen_days_trial(request):
+    _require_local_dev_mode()
     _require_superdev_device(request)
     from core.license_service import LicenseService
 
@@ -448,6 +456,7 @@ def start_one_hour_trial(request):
 
 @license_router.post("/trial/expire-now/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def expire_trial_now(request):
+    _require_local_dev_mode()
     _require_superdev_device(request)
     from core.license_service import LicenseService
 
@@ -463,6 +472,7 @@ def expire_trial_now(request):
 
 @license_router.post("/trial/reactivate-lifetime/", response={200: LicenseStatusOut, 403: dict}, auth=JWTAuth())
 def reactivate_lifetime(request):
+    _require_local_dev_mode()
     _require_superdev_device(request)
     from core.license_service import LicenseService, generate_valid_product_key
 
@@ -659,6 +669,7 @@ class AutoSetupPostgresOut(Schema):
     auth=JWTAuth(),
 )
 def auto_setup_postgres(request, data: AutoSetupPostgresIn):
+    _require_local_dev_mode()
     _require_superdev_device(request)
 
     db_name = (data.db_name or "restaurant_db").strip()
