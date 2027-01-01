@@ -130,6 +130,28 @@ pub fn verify_entries(
             };
         }
 
+        // إعادة حساب entry_hash من الأعمدة المخزّنة (type_sha + payload_sha256 + prev_hash + entry_epoch_ms)
+        let type_sha = resto_core::ledger::sha256_hex(e.entity_type.trim().as_bytes());
+        let canonical = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            tenant_str,
+            e.seq_no,
+            type_sha,
+            e.entity_id.trim(),
+            e.payload_sha256.trim().to_lowercase(),
+            e.prev_hash.trim().to_lowercase(),
+            e.entry_epoch_ms
+        );
+        let recomputed_entry = resto_core::ledger::sha256_hex(canonical.as_bytes());
+        if !constant_time_hex_eq(&e.entry_hash, &recomputed_entry) {
+            return ChainVerificationReport {
+                valid: false,
+                checked_count: 0,
+                broken_at_seq: Some(e.seq_no),
+                reason: Some("recomputed entry_hash mismatch".to_string()),
+            };
+        }
+
         let Some(pub_b64) = public_keys_by_version.get(&(e.signing_key_version as u64)) else {
             return ChainVerificationReport {
                 valid: false,

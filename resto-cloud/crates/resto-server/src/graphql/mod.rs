@@ -70,6 +70,43 @@ pub struct DailyMerkleRootOut {
     pub ots_status: String,
 }
 
+#[derive(SimpleObject)]
+pub struct SubscriptionPlanOut {
+    pub id: Uuid,
+    pub code: String,
+    pub name_ar: String,
+    pub price_lyd: String,
+    pub billing_cycle_days: i32,
+    pub max_branches: i32,
+    pub max_devices: i32,
+}
+
+#[derive(SimpleObject)]
+pub struct SubscriptionStatusOut {
+    pub tenant_id: Uuid,
+    pub status: String,
+    pub is_write_allowed: bool,
+    pub plan_code: Option<String>,
+    pub trial_ends_at: Option<String>,
+    pub current_period_end: Option<String>,
+    pub grace_period_ends_at: Option<String>,
+    pub suspended_at: Option<String>,
+}
+
+#[derive(SimpleObject)]
+pub struct SubscriptionPaymentOut {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub tenant_slug: Option<String>,
+    pub plan_code: String,
+    pub payment_method: String,
+    pub amount_lyd: String,
+    pub bank_name: Option<String>,
+    pub transfer_reference: Option<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
 #[derive(InputObject)]
 pub struct IssueLicenseInput {
     pub machine_id: String,
@@ -237,6 +274,120 @@ impl QueryRoot {
             ots_status: r.ots_status,
         }))
     }
+
+    async fn subscription_plans(&self, ctx: &Context<'_>) -> GqlResult<Vec<SubscriptionPlanOut>> {
+        let _ = require_user(ctx)?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        let plans = svc.list_plans().await.map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(plans
+            .into_iter()
+            .map(|p| SubscriptionPlanOut {
+                id: p.id,
+                code: p.code,
+                name_ar: p.name_ar,
+                price_lyd: p.price_lyd,
+                billing_cycle_days: p.billing_cycle_days,
+                max_branches: p.max_branches,
+                max_devices: p.max_devices,
+            })
+            .collect())
+    }
+
+    async fn subscription_status(&self, ctx: &Context<'_>) -> GqlResult<SubscriptionStatusOut> {
+        let user = require_user(ctx)?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        let s = svc
+            .get_status(user.tenant_id, chrono::Utc::now())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(SubscriptionStatusOut {
+            tenant_id: s.tenant_id,
+            status: s.status,
+            is_write_allowed: s.is_write_allowed,
+            plan_code: s.plan_code,
+            trial_ends_at: s.trial_ends_at,
+            current_period_end: s.current_period_end,
+            grace_period_ends_at: s.grace_period_ends_at,
+            suspended_at: s.suspended_at,
+        })
+    }
+
+    async fn my_subscription_payments(
+        &self,
+        ctx: &Context<'_>,
+    ) -> GqlResult<Vec<SubscriptionPaymentOut>> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        let rows = svc
+            .list_my_payments(user.tenant_id)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(rows
+            .into_iter()
+            .map(|p| SubscriptionPaymentOut {
+                id: p.id,
+                tenant_id: p.tenant_id,
+                tenant_slug: p.tenant_slug,
+                plan_code: p.plan_code,
+                payment_method: p.payment_method,
+                amount_lyd: p.amount_lyd,
+                bank_name: p.bank_name,
+                transfer_reference: p.transfer_reference,
+                status: p.status,
+                created_at: p.created_at,
+            })
+            .collect())
+    }
+
+    async fn superdev_subscription_payments(
+        &self,
+        ctx: &Context<'_>,
+        status: Option<String>,
+        limit: Option<i32>,
+        offset: Option<i32>,
+    ) -> GqlResult<Vec<SubscriptionPaymentOut>> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        let rows = svc
+            .superdev_list_payments(status.as_deref(), limit.unwrap_or(50), offset.unwrap_or(0))
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(rows
+            .into_iter()
+            .map(|p| SubscriptionPaymentOut {
+                id: p.id,
+                tenant_id: p.tenant_id,
+                tenant_slug: p.tenant_slug,
+                plan_code: p.plan_code,
+                payment_method: p.payment_method,
+                amount_lyd: p.amount_lyd,
+                bank_name: p.bank_name,
+                transfer_reference: p.transfer_reference,
+                status: p.status,
+                created_at: p.created_at,
+            })
+            .collect())
+    }
 }
 
 pub struct MutationRoot;
@@ -390,6 +541,12 @@ impl MutationRoot {
             .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للمدير فقط."))?;
 
         let state = ctx.data::<AppState>()?;
+        if let Some(ref guard) = state.write_guard {
+            guard
+                .ensure_write_allowed(user.tenant_id, chrono::Utc::now())
+                .await
+                .map_err(|e| GqlError::new(e.public_message()))?;
+        }
         let pool = state
             .pool
             .as_ref()
@@ -485,6 +642,117 @@ impl MutationRoot {
             signature_b64: r.signature_b64,
             ots_status: r.ots_status,
         })
+    }
+
+    async fn submit_bank_transfer_payment(
+        &self,
+        ctx: &Context<'_>,
+        plan_code: String,
+        bank_name: String,
+        transfer_reference: String,
+        sender_name: Option<String>,
+        receipt_r2_key: Option<String>,
+    ) -> GqlResult<Uuid> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للمدير فقط."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        svc.submit_bank_transfer(
+            user.tenant_id,
+            user.user_id,
+            &plan_code,
+            &bank_name,
+            &transfer_reference,
+            sender_name.as_deref(),
+            receipt_r2_key.as_deref(),
+        )
+        .await
+        .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn superdev_record_cash_payment(
+        &self,
+        ctx: &Context<'_>,
+        tenant_id: Uuid,
+        plan_code: String,
+        cash_receipt_no: Option<String>,
+        note: Option<String>,
+    ) -> GqlResult<Uuid> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        svc.superdev_record_cash_payment(
+            user.user_id,
+            TenantId::new(tenant_id),
+            &plan_code,
+            cash_receipt_no.as_deref(),
+            note.as_deref(),
+        )
+        .await
+        .map_err(|e| GqlError::new(e.public_message()))
+    }
+
+    async fn superdev_approve_payment(
+        &self,
+        ctx: &Context<'_>,
+        payment_id: Uuid,
+        note: Option<String>,
+    ) -> GqlResult<bool> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        svc.superdev_approve_bank_transfer(user.user_id, payment_id, note.as_deref())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(true)
+    }
+
+    async fn superdev_reject_payment(
+        &self,
+        ctx: &Context<'_>,
+        payment_id: Uuid,
+        note: String,
+    ) -> GqlResult<bool> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        svc.superdev_reject_bank_transfer(user.user_id, payment_id, &note)
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))?;
+        Ok(true)
+    }
+
+    async fn superdev_sweep_subscriptions(&self, ctx: &Context<'_>) -> GqlResult<i32> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+        let state = ctx.data::<AppState>()?;
+        let svc = state
+            .subscriptions
+            .as_ref()
+            .ok_or_else(|| GqlError::new("خدمة الاشتراكات غير متاحة."))?;
+        svc.superdev_sweep_due_subscriptions(chrono::Utc::now())
+            .await
+            .map_err(|e| GqlError::new(e.public_message()))
     }
 }
 

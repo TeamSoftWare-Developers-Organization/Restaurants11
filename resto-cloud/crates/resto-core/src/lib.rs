@@ -1,5 +1,6 @@
 pub mod ledger;
 pub mod license;
+pub mod subscription;
 pub mod sync_hash;
 
 use serde::{Deserialize, Serialize};

@@ -37,6 +37,7 @@ use crate::db;
 use crate::AppState;
 
 const DEFAULT_MAX_DECODING_BYTES: usize = 1024 * 1024; // 1 MB
+const MAX_OFFLINE_SYNC_BATCH: usize = 200;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Clone)]
@@ -299,6 +300,9 @@ impl OrderSyncService for OrderSyncSvc {
         let device_id = req.device_id.trim().to_string();
         if device_id.is_empty() {
             return Err(Status::invalid_argument("device_id is required"));
+        }
+        if req.orders.len() > MAX_OFFLINE_SYNC_BATCH {
+            return Err(Status::invalid_argument("batch size exceeds maximum limit (200)"));
         }
 
         let pool = self

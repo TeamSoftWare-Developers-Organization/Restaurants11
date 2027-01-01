@@ -75,8 +75,21 @@ async fn main() {
         ))),
         _ => None,
     };
+    let subscriptions = pool.as_ref().map(|p| {
+        Arc::new(resto_server::subscription::SubscriptionService::new(
+            p.clone(),
+            ledger.clone(),
+        ))
+    });
+    let write_guard = pool.as_ref().map(|p| {
+        Arc::new(resto_server::subscription::PgSubscriptionWriteGuard::new(
+            p.clone(),
+        )) as Arc<dyn resto_server::subscription::SubscriptionWriteGuard>
+    });
     let mut state = AppState::new(pool, config, openbao);
     state.ledger = ledger;
+    state.subscriptions = subscriptions;
+    state.write_guard = write_guard;
     let app = build_router(state.clone());
 
     let listener = match TcpListener::bind(bind_addr).await {

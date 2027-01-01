@@ -38,8 +38,15 @@ TEST_DATABASE_URL="postgresql://resto_app_rw:PASS@127.0.0.1:5432/restoerp" \
 ## السجل التشفيري وMerkle Root (المهمة #14)
 - مفتاح توقيع التدقيق المستقل في OpenBao: `restoerp-audit` (`BAO_AUDIT_TRANSIT_KEY`) مع بادئتي فصل النطاق `RESTOERP_AUDIT_V1:` و`RESTOERP_MERKLE_V1:`.
 - الهجرة: `migrations/0004_audit_hash_chain.sql` (`tenant_chain_heads`, `audit_hash_chain`, `daily_merkle_roots` مع `FORCE RLS` و`REVOKE UPDATE, DELETE, TRUNCATE` صراحةً على `audit_hash_chain` لدور `resto_app_rw`).
-- إذا أُنشئ دور `resto_app_rw` بعد تطبيق الهجرات، أعد تشغيل كتل `GRANT/REVOKE` في الهجرات `0001`–`0004`.
+- إذا أُنشئ دور `resto_app_rw` بعد تطبيق الهجرات، أعد تشغيل كتل `GRANT/REVOKE` في الهجرات `0001`–`0005`.
+- **تقسيم اليوم في `daily_merkle_roots`:** يعتمد على **`entry_epoch_ms` محوّلاً إلى UTC** (`[00:00:00Z, +86400000ms)`) لضمان تطابق الجذر مع Scala 3 / Spring Batch (#17).
 - **توافق Scala 3 (#17):** معادلة السلسلة وجذر Merkle (بادئة `0x00` للأوراق و`0x01` للعقد الداخلية) موثّقة ومختبرة بمتجهات ثابتة في `crates/resto-core/src/ledger.rs`.
+
+## الاشتراكات اليدوية للسحابة (المهمة #15)
+- طرق الدفع المسموح بها حصرياً: `CASH` و`BANK_TRANSFER` (بدون أي بوابات دفع خارجية).
+- الهجرة: `migrations/0005_manual_subscriptions.sql` مع فهرس فريد جزئي عبر جميع المستأجرين `uq_sub_payments_active_bank_ref` لمنع تكرار `transfer_reference` في `PENDING`/`APPROVED`.
+- دورة الحياة: `TRIAL ← ACTIVE ← GRACE_PERIOD ← SUSPENDED`، مع حارس الكتابة (`SubscriptionWriteGuard`) لمنع التعديلات عند `SUSPENDED` وإبقاء تسجيل الدخول وقراءة الاشتراك ورفع الحوالة ومسارات SuperDev متاحة للتجديد.
+- **سياسة `SyncOfflineOrders` أثناء `SUSPENDED`:** يُسمح بتفريغ الفواتير الأوفلاين المنشأة قبل `suspended_at` حتى لا تحدث فجوة محاسبية، بينما تُمنع الكتابة السحابية الجديدة.
 
 ## توليد شهادات اختبار محلية بـ OpenSSL
   ```bash

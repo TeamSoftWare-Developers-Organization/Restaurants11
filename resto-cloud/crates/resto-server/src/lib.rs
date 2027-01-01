@@ -6,6 +6,7 @@ pub mod graphql;
 pub mod grpc;
 pub mod ledger;
 pub mod openbao;
+pub mod subscription;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use crate::error::AppError;
 use crate::graphql::{build_schema, AppSchema};
 use crate::ledger::AuditLedgerService;
 use crate::openbao::OpenBaoClient;
+use crate::subscription::{SubscriptionService, SubscriptionWriteGuard};
 
 const MAX_GRAPHQL_BODY_BYTES: usize = 512 * 1024; // 512 KB
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -41,6 +43,8 @@ pub struct AppState {
     pub revocation: Arc<dyn TokenRevocationStore>,
     pub openbao: Option<Arc<OpenBaoClient>>,
     pub ledger: Option<Arc<AuditLedgerService>>,
+    pub subscriptions: Option<Arc<SubscriptionService>>,
+    pub write_guard: Option<Arc<dyn SubscriptionWriteGuard>>,
 }
 
 impl AppState {
@@ -55,6 +59,8 @@ impl AppState {
             revocation: Arc::new(InMemoryRevocationStore::default()),
             openbao,
             ledger: None,
+            subscriptions: None,
+            write_guard: None,
         }
     }
 }
@@ -245,11 +251,20 @@ mod tests {
         for q in [
             "{ me { userId } }",
             "{ tenantSettings { currency } }",
+            "{ subscriptionPlans { code } }",
+            "{ subscriptionStatus { status } }",
+            "{ mySubscriptionPayments { id } }",
+            r#"{ superdevSubscriptionPayments(status: "PENDING") { id } }"#,
             r#"{ verifyAuditChain(fromSeq: 1, toSeq: 10) { valid } }"#,
             r#"{ dailyMerkleRoot(anchorDate: "2027-01-01") { merkleRoot } }"#,
             r#"mutation { updateTenantSettings(currency: "USD", timezone: "UTC") { currency } }"#,
             r#"mutation { superdevIssueLicense(input: { machineId: "M1", tenantId: "T1" }) }"#,
             r#"mutation { computeDailyMerkleRoot(anchorDate: "2027-01-01") { merkleRoot } }"#,
+            r#"mutation { submitBankTransferPayment(planCode: "PRO", bankName: "Jumhouria", transferReference: "TRX-1001") }"#,
+            r#"mutation { superdevRecordCashPayment(tenantId: "00000000-0000-0000-0000-000000000001", planCode: "PRO") }"#,
+            r#"mutation { superdevApprovePayment(paymentId: "00000000-0000-0000-0000-000000000001") }"#,
+            r#"mutation { superdevRejectPayment(paymentId: "00000000-0000-0000-0000-000000000001", note: "bad") }"#,
+            r#"mutation { superdevSweepSubscriptions }"#,
         ] {
             let resp = schema.execute(q).await;
             assert!(!resp.errors.is_empty(), "expected auth error for {q}");
@@ -359,5 +374,56 @@ mod tests {
         let verified = parse_and_verify_rs2_token(&token, &pub_b64).expect("rs2 verifies");
         assert_eq!(verified.tenant_id, "tenant-99");
         assert_eq!(verified.machine_id, "E165-594A-81A8-FF6F");
+    }
+
+    struct AlwaysSuspendedGuard;
+
+    impl SubscriptionWriteGuard for AlwaysSuspendedGuard {
+        fn ensure_write_allowed<'a>(
+            &'a self,
+            _tenant_id: TenantId,
+            _now_utc: chrono::DateTime<chrono::Utc>,
+        ) -> crate::subscription::BoxFuture<'a, Result<(), crate::subscription::SubscriptionError>> {
+            Box::pin(async { Err(crate::subscription::SubscriptionError::Suspended) })
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_write_guard_blocks_mutations_and_rbac_protects_superdev_subs() {
+        let mut st = test_state("production");
+        st.write_guard = Some(Arc::new(AlwaysSuspendedGuard));
+        let schema = build_schema(st);
+
+        let manager = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            tenant_id: TenantId::new_v4(),
+            role: "MANAGER".to_string(),
+            is_superdev: false,
+            jti: Uuid::new_v4(),
+        };
+
+        // 1) حارس الكتابة يمنع updateTenantSettings عند SUSPENDED
+        let blocked = schema
+            .execute(
+                GqlRequest::new(
+                    r#"mutation { updateTenantSettings(currency: "USD", timezone: "UTC") { currency } }"#,
+                )
+                .data(manager.clone()),
+            )
+            .await;
+        assert!(!blocked.errors.is_empty());
+        assert!(blocked.errors[0].message.contains("القراءة فقط"));
+
+        // 2) MANAGER يُرفض على مسارات superdev*
+        for q in [
+            r#"{ superdevSubscriptionPayments { id } }"#,
+            r#"mutation { superdevRecordCashPayment(tenantId: "00000000-0000-0000-0000-000000000001", planCode: "PRO") }"#,
+            r#"mutation { superdevApprovePayment(paymentId: "00000000-0000-0000-0000-000000000001") }"#,
+            r#"mutation { superdevRejectPayment(paymentId: "00000000-0000-0000-0000-000000000001", note: "x") }"#,
+            r#"mutation { superdevSweepSubscriptions }"#,
+        ] {
+            let resp = schema.execute(GqlRequest::new(q).data(manager.clone())).await;
+            assert!(!resp.errors.is_empty(), "manager must be denied on {q}");
+        }
     }
 }
