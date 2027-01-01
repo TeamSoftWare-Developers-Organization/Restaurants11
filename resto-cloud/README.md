@@ -1,20 +1,22 @@
-# خادم السحابة `resto-cloud` (المهمة #11)
+# خادم السحابة `resto-cloud` (المهمتان #11 و#12)
 
-الأساس الهيكلي لخادم **RestoERP Enterprise Backend** بلغة Rust (`Axum + tokio + sqlx`) مع عزل بيانات المطاعم على مستوى PostgreSQL (`tenant_id` + `FORCE ROW LEVEL SECURITY`)، بدون التأثير على خادم Django أو بناء Windows الحالي.
+الأساس الهيكلي لخادم **RestoERP Enterprise Backend** بلغة Rust (`Axum + tokio + sqlx + Async-GraphQL`) مع عزل بيانات المطاعم على مستوى PostgreSQL (`tenant_id` + `FORCE ROW LEVEL SECURITY`)، والمصادقة `Argon2id + JWT`، وربط **OpenBao Transit Ed25519** لتوقيع والتحقق من تراخيص `RS2.*`.
 
 ## الهيكل
-- `crates/resto-core`: أنواع مشتركة (`TenantId`، `CoreError`)، وجاهز لوحدات التحقق `Ed25519` (`RS2.*`) والسجل التشفيري.
-- `crates/resto-server`: خادم Axum مع `TraceLayer`، `TimeoutLayer`، `DefaultBodyLimit`، تسجيل JSON، وإيقاف آمن.
-- `migrations/0001_tenant_rls_foundation.sql`: جدولا `tenants` و`tenant_settings` مع `ENABLE` و`FORCE ROW LEVEL SECURITY` وسياسة `USING` و`WITH CHECK`.
+- `crates/resto-core`: `TenantId`، `CoreError`، ووحدة التحقق اللامتماثل **`RS2.*`** (`license.rs`) المطابقة 100% لـ Django وOpenBao (`prehashed = false`).
+- `crates/resto-server`:
+  - `openbao.rs`: عميل AppRole مع `RwLock` في الذاكرة وإعادة مصادقة تلقائية عند `401/403` وقراءة `latest_version`.
+  - `auth/mod.rs`: `Argon2id`، `JWT (HS256)` (`access`/`refresh`/`jti`)، `TokenRevocationStore` (جاهز للربط بـ Redis في المهمة #9)، وFail-Closed لـ `SUPERDEV_MASTER_PASSCODE`.
+  - `graphql/mod.rs`: خادم `POST /graphql` (حد 512KB) مع تعطيل Introspection خارج `local_dev`، و`limit_depth(6)`، و`limit_complexity(100)`.
+- `migrations/`:
+  - `0001_tenant_rls_foundation.sql`: جدولا `tenants` و`tenant_settings` مع `FORCE RLS`.
+  - `0002_auth_rbac_schema.sql`: جدولا `users` (مع `FORCE RLS`) و`revoked_tokens`، ودالة تسجيل الدخول المقيّدة `auth_lookup_login_user(...)` (`SECURITY DEFINER`).
 
 ## ضوابط عزل PostgreSQL وPgBouncer
-1. **فصل أدوار قاعدة البيانات:**
-   - **الهجرات (`0001_*.sql`):** تُشغَّل بدور مالك ثابت (`owner`) يُحفظ في OpenBao KV v2.
-   - **وقت التشغيل:** يتصل خادم Axum بدور `resto_app_rw` (بدون `SUPERUSER` وبدون `BYPASSRLS`).
-2. **معاملات معزولة فقط (`set_config(..., true)`):**
-   استخدم دائماً `db::begin_tenant_tx(&pool, tenant_id)` التي تستدعي `SELECT set_config('app.current_tenant_id', $1, true)` داخل معاملة؛ يُمنع استخدام `SET` على مستوى الجلسة.
-3. **PgBouncer Transaction Pooling:**
-   اضبط `DB_DISABLE_PREPARED_CACHE=true` لتفعيل `statement_cache_capacity(0)`.
+1. **ترتيب إنشاء `resto_app_rw`:** أنشئ دور `resto_app_rw` (بدون `SUPERUSER` وبدون `BYPASSRLS`) **قبل** تطبيق الهجرات `0001` و`0002`، أو أعد تشغيل أوامر `GRANT` بشكل متكرر بعد إنشائه.
+2. **معاملات معزولة فقط (`set_config(..., true)`):** استخدم دائماً `db::begin_tenant_tx(&pool, tenant_id)`؛ يُمنع `SET` على مستوى الجلسة.
+3. **PgBouncer Transaction Pooling:** اضبط `DB_DISABLE_PREPARED_CACHE=true` لتفعيل `statement_cache_capacity(0)`.
+4. **TraceLayer آمن:** لا تُسجَّل ترويسات `Authorization` أو `Cookie` أو أجسام الطلبات.
 
 ## الاختبارات
 ```bash

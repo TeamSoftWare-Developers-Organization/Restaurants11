@@ -1,0 +1,348 @@
+use async_graphql::{
+    Context, EmptySubscription, Error as GqlError, InputObject, Object, Result as GqlResult,
+    Schema, SimpleObject,
+};
+use resto_core::license::{
+    canonical_license_json, parse_and_verify_rs2_token, CanonicalLicensePayload,
+};
+use resto_core::TenantId;
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::auth::{
+    issue_token_pair, verify_password, verify_token, AuthenticatedUser, TokenType,
+};
+use crate::db;
+use crate::AppState;
+
+pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+
+#[derive(SimpleObject)]
+pub struct UserInfo {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub role: String,
+    pub is_superdev: bool,
+}
+
+#[derive(SimpleObject)]
+pub struct AuthTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub user: UserInfo,
+}
+
+#[derive(SimpleObject)]
+pub struct TenantSettingsOut {
+    pub tenant_id: Uuid,
+    pub currency: String,
+    pub timezone: String,
+}
+
+#[derive(SimpleObject)]
+pub struct VerifiedLicenseOut {
+    pub valid: bool,
+    pub machine_id: String,
+    pub tenant_id: String,
+    pub tier: Option<String>,
+    pub jti: Option<String>,
+}
+
+#[derive(InputObject)]
+pub struct IssueLicenseInput {
+    pub machine_id: String,
+    pub tenant_id: String,
+    pub tier: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+fn require_user<'a>(ctx: &'a Context<'_>) -> GqlResult<&'a AuthenticatedUser> {
+    ctx.data_opt::<AuthenticatedUser>()
+        .ok_or_else(|| GqlError::new("غير مصرح: يرجى تسجيل الدخول أولاً."))
+}
+
+fn require_jwt_secret<'a>(state: &'a AppState) -> GqlResult<&'a str> {
+    state
+        .config
+        .jwt_secret
+        .as_deref()
+        .filter(|s| s.len() >= crate::auth::MIN_JWT_SECRET_LEN)
+        .ok_or_else(|| GqlError::new("إعدادات المصادقة غير مكتملة."))
+}
+
+pub struct QueryRoot;
+
+#[Object]
+impl QueryRoot {
+    async fn me(&self, ctx: &Context<'_>) -> GqlResult<UserInfo> {
+        let user = require_user(ctx)?;
+        Ok(UserInfo {
+            user_id: user.user_id,
+            tenant_id: user.tenant_id.as_uuid(),
+            role: user.role.clone(),
+            is_superdev: user.is_superdev,
+        })
+    }
+
+    async fn tenant_settings(&self, ctx: &Context<'_>) -> GqlResult<TenantSettingsOut> {
+        let user = require_user(ctx)?;
+        let state = ctx.data::<AppState>()?;
+        let pool = state
+            .pool
+            .as_ref()
+            .ok_or_else(|| GqlError::new("قاعدة البيانات غير متاحة حالياً."))?;
+
+        let mut tx = db::begin_tenant_tx(pool, user.tenant_id)
+            .await
+            .map_err(|_| GqlError::new("تعذر فتح معاملة آمنة للمستأجر."))?;
+
+        let row = sqlx::query(
+            "SELECT tenant_id, currency, timezone FROM tenant_settings WHERE tenant_id = $1",
+        )
+        .bind(user.tenant_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| GqlError::new("تعذر قراءة إعدادات المطعم."))?;
+
+        let _ = tx.commit().await;
+
+        let Some(row) = row else {
+            return Err(GqlError::new("إعدادات المطعم غير موجودة."));
+        };
+
+        Ok(TenantSettingsOut {
+            tenant_id: row.try_get("tenant_id").map_err(|_| GqlError::new("خطأ داخلي."))?,
+            currency: row.try_get("currency").map_err(|_| GqlError::new("خطأ داخلي."))?,
+            timezone: row.try_get("timezone").map_err(|_| GqlError::new("خطأ داخلي."))?,
+        })
+    }
+
+    async fn verify_license_token(
+        &self,
+        ctx: &Context<'_>,
+        token: String,
+    ) -> GqlResult<VerifiedLicenseOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للإدارة فقط."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let pub_key = if let Some(ref pk) = state.config.license_ed25519_public_key {
+            pk.clone()
+        } else if let Some(ref bao) = state.openbao {
+            bao.fetch_public_key_b64()
+                .await
+                .map_err(|_| GqlError::new("تعذر جلب المفتاح العام من OpenBao."))?
+        } else {
+            return Err(GqlError::new("المفتاح العام للتراخيص غير مهيأ."));
+        };
+
+        let payload = parse_and_verify_rs2_token(&token, &pub_key)
+            .map_err(|_| GqlError::new("رمز الترخيص غير صالح."))?;
+
+        if !user.is_superdev && payload.tenant_id != user.tenant_id.to_string() {
+            return Err(GqlError::new("الوصول مرفوض: الترخيص لا يخص هذا المطعم."));
+        }
+
+        Ok(VerifiedLicenseOut {
+            valid: true,
+            machine_id: payload.machine_id,
+            tenant_id: payload.tenant_id,
+            tier: payload.tier,
+            jti: payload.jti,
+        })
+    }
+}
+
+pub struct MutationRoot;
+
+#[Object]
+impl MutationRoot {
+    async fn login(
+        &self,
+        ctx: &Context<'_>,
+        tenant_slug: String,
+        username: String,
+        password: String,
+    ) -> GqlResult<AuthTokens> {
+        let state = ctx.data::<AppState>()?;
+        let secret = require_jwt_secret(state)?;
+        let pool = state
+            .pool
+            .as_ref()
+            .ok_or_else(|| GqlError::new("قاعدة البيانات غير متاحة حالياً."))?;
+
+        let row = sqlx::query(
+            "SELECT user_id, tenant_id, password_hash, role, is_superdev, is_active FROM auth_lookup_login_user($1, $2)",
+        )
+        .bind(tenant_slug.trim())
+        .bind(username.trim())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| GqlError::new("تعذر التحقق من بيانات الدخول."))?;
+
+        let Some(row) = row else {
+            return Err(GqlError::new("بيانات الدخول غير صحيحة."));
+        };
+
+        let is_active: bool = row
+            .try_get("is_active")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        let hash: String = row
+            .try_get("password_hash")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+
+        if !is_active || !verify_password(&password, &hash) {
+            return Err(GqlError::new("بيانات الدخول غير صحيحة."));
+        }
+
+        let user_id: Uuid = row
+            .try_get("user_id")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        let tenant_uuid: Uuid = row
+            .try_get("tenant_id")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        let role: String = row
+            .try_get("role")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        let is_superdev: bool = row
+            .try_get("is_superdev")
+            .map_err(|_| GqlError::new("خطأ داخلي."))?;
+        let tenant_id = TenantId::new(tenant_uuid);
+
+        let (access_token, refresh_token) =
+            issue_token_pair(secret, user_id, tenant_id, &role, is_superdev)
+                .map_err(|_| GqlError::new("تعذر إصدار رمز الدخول."))?;
+
+        Ok(AuthTokens {
+            access_token,
+            refresh_token,
+            user: UserInfo {
+                user_id,
+                tenant_id: tenant_uuid,
+                role,
+                is_superdev,
+            },
+        })
+    }
+
+    async fn refresh_token(&self, ctx: &Context<'_>, refresh_token: String) -> GqlResult<AuthTokens> {
+        let state = ctx.data::<AppState>()?;
+        let secret = require_jwt_secret(state)?;
+        let user = verify_token(
+            secret,
+            &refresh_token,
+            TokenType::Refresh,
+            state.revocation.as_ref(),
+        )
+        .map_err(|_| GqlError::new("رمز التحديث غير صالح أو منتهي الصلاحية."))?;
+
+        let (access_token, new_refresh_token) = issue_token_pair(
+            secret,
+            user.user_id,
+            user.tenant_id,
+            &user.role,
+            user.is_superdev,
+        )
+        .map_err(|_| GqlError::new("تعذر تجديد رمز الدخول."))?;
+
+        Ok(AuthTokens {
+            access_token,
+            refresh_token: new_refresh_token,
+            user: UserInfo {
+                user_id: user.user_id,
+                tenant_id: user.tenant_id.as_uuid(),
+                role: user.role,
+                is_superdev: user.is_superdev,
+            },
+        })
+    }
+
+    async fn update_tenant_settings(
+        &self,
+        ctx: &Context<'_>,
+        currency: String,
+        timezone: String,
+    ) -> GqlResult<TenantSettingsOut> {
+        let user = require_user(ctx)?;
+        user.require_manager()
+            .map_err(|_| GqlError::new("الوصول مرفوض: هذه العملية متاحة للمدير فقط."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let pool = state
+            .pool
+            .as_ref()
+            .ok_or_else(|| GqlError::new("قاعدة البيانات غير متاحة حالياً."))?;
+
+        let mut tx = db::begin_tenant_tx(pool, user.tenant_id)
+            .await
+            .map_err(|_| GqlError::new("تعذر فتح معاملة آمنة للمستأجر."))?;
+
+        sqlx::query(
+            "INSERT INTO tenant_settings (tenant_id, currency, timezone) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id) DO UPDATE SET currency = EXCLUDED.currency, timezone = EXCLUDED.timezone, updated_at = NOW()",
+        )
+        .bind(user.tenant_id.as_uuid())
+        .bind(currency.trim())
+        .bind(timezone.trim())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| GqlError::new("تعذر تحديث إعدادات المطعم."))?;
+
+        tx.commit()
+            .await
+            .map_err(|_| GqlError::new("تعذر حفظ التغييرات."))?;
+
+        Ok(TenantSettingsOut {
+            tenant_id: user.tenant_id.as_uuid(),
+            currency: currency.trim().to_string(),
+            timezone: timezone.trim().to_string(),
+        })
+    }
+
+    async fn superdev_issue_license(
+        &self,
+        ctx: &Context<'_>,
+        input: IssueLicenseInput,
+    ) -> GqlResult<String> {
+        let user = require_user(ctx)?;
+        user.require_superdev()
+            .map_err(|_| GqlError::new("الوصول مرفوض: مخصص حصرياً لـ SuperDev."))?;
+
+        let state = ctx.data::<AppState>()?;
+        let bao = state
+            .openbao
+            .as_ref()
+            .ok_or_else(|| GqlError::new("عميل OpenBao غير مهيأ."))?;
+
+        let payload = CanonicalLicensePayload {
+            machine_id: input.machine_id.trim().to_uppercase(),
+            tenant_id: input.tenant_id.trim().to_string(),
+            tier: Some(input.tier.unwrap_or_else(|| "LIFETIME".to_string())),
+            issued_at: Some(chrono::Utc::now().to_rfc3339()),
+            expires_at: input.expires_at,
+            jti: Some(Uuid::new_v4().to_string()),
+        };
+
+        let canon = canonical_license_json(&payload)
+            .map_err(|_| GqlError::new("حمولة الترخيص غير صالحة."))?;
+
+        bao.sign_license_payload(&canon)
+            .await
+            .map_err(|_| GqlError::new("تعذر توقيع الترخيص عبر OpenBao Transit."))
+    }
+}
+
+pub fn build_schema(state: AppState) -> AppSchema {
+    let mut builder = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(state.clone())
+        .limit_depth(6)
+        .limit_complexity(100);
+
+    // Fail-Closed: تعطيل Introspection في جميع البيئات ما عدا local_dev الصريح
+    if state.config.run_env != "local_dev" {
+        builder = builder.disable_introspection();
+    }
+
+    builder.finish()
+}

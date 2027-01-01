@@ -1,3 +1,5 @@
+pub mod license;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -58,6 +60,10 @@ pub enum CoreError {
     NotFound,
     #[error("قاعدة البيانات غير متاحة حالياً.")]
     DatabaseUnavailable,
+    #[error("رمز الترخيص غير صالح أو تم التلاعب بتوقيعه.")]
+    InvalidLicenseToken,
+    #[error("المفتاح العام غير صالح.")]
+    InvalidPublicKey,
     #[error("حدث خطأ داخلي في الخادم.")]
     Internal,
 }

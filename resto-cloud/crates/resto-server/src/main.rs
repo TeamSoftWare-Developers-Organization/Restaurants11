@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use resto_server::config::AppConfig;
+use resto_server::openbao::OpenBaoClient;
 use resto_server::{build_router, db, AppState};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -26,6 +29,7 @@ async fn main() {
         bind_addr = %config.bind_addr,
         db_max_connections = config.db_max_connections,
         db_disable_prepared_cache = config.db_disable_prepared_cache,
+        openbao_configured = config.openbao.is_some(),
         "starting resto-cloud server"
     );
 
@@ -47,8 +51,23 @@ async fn main() {
         None
     };
 
+    let openbao = if let Some(ref bao_cfg) = config.openbao {
+        match OpenBaoClient::new(bao_cfg.clone()) {
+            Ok(c) => Some(Arc::new(c)),
+            Err(err) => {
+                tracing::error!(reason = %err, "failed to initialize OpenBao client");
+                if config.run_env == "production" {
+                    std::process::exit(1);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let bind_addr = config.bind_addr;
-    let state = AppState { pool, config };
+    let state = AppState::new(pool, config, openbao);
     let app = build_router(state);
 
     let listener = match TcpListener::bind(bind_addr).await {

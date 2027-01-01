@@ -67,6 +67,11 @@ mod tests {
             database_url: Some(db_url),
             db_max_connections: 4,
             db_disable_prepared_cache: true,
+            jwt_secret: None,
+            license_ed25519_public_key: None,
+            superdev_master_passcode: None,
+            cors_allowed_origins: vec![],
+            openbao: None,
         };
         let pool = create_pg_pool(&cfg).await.expect("connect test db");
 
