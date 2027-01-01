@@ -19,7 +19,7 @@ void main() {
 
   late final DriverController controller;
   final threatGuard = ThreatGuardController(
-    service: NoopRaspSecurityService(),
+    service: raspPolicy.enabled ? FreeRaspService() : NoopRaspSecurityService(),
     policy: raspPolicy,
     onCriticalThreat: (_) => controller.logout(),
   );

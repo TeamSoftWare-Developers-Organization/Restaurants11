@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# سكربت بناء إصدار محصّن (Obfuscated + Split Debug Info) لتطبيقَي driver_app و staff_app
+# سكربت بناء إصدار محصّن (Obfuscated + R8 + Split Debug Info) لتطبيقَي driver_app و staff_app
 # المتغيرات المطلوبة:
 #   API_BASE_URL              (يجب أن يبدأ بـ https://)
 #   SSL_PIN_ALLOWED_HOST      (اسم النطاق المطابق تماماً)
 #   SSL_PINS_SHA256           (بصمتان على الأقل مفصولتان بفاصلة: نشطة,احتياطية)
-#   RASP_ANDROID_PACKAGE_NAME (معرّف حزمة Android)
 #   RASP_SIGNING_CERT_HASHES  (بصمة شهادة توقيع Android بـ Base64)
+#
+# بيانات التوقيع لكل تطبيق:
+#   resto-mobile/apps/<app>/android/key.properties
+#   أو متغيرات البيئة: KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
 
 required_vars=(
   API_BASE_URL
   SSL_PIN_ALLOWED_HOST
   SSL_PINS_SHA256
-  RASP_ANDROID_PACKAGE_NAME
   RASP_SIGNING_CERT_HASHES
 )
 
@@ -41,22 +43,31 @@ COMMON_DEFINES=(
   "--dart-define=SSL_PIN_ALLOWED_HOST=${SSL_PIN_ALLOWED_HOST}"
   "--dart-define=SSL_PINS_SHA256=${SSL_PINS_SHA256}"
   "--dart-define=RASP_ENABLED=true"
-  "--dart-define=RASP_ANDROID_PACKAGE_NAME=${RASP_ANDROID_PACKAGE_NAME}"
   "--dart-define=RASP_SIGNING_CERT_HASHES=${RASP_SIGNING_CERT_HASHES}"
   "--dart-define=RASP_ALLOW_SIDELOAD=${RASP_ALLOW_SIDELOAD:-true}"
 )
 
-for app in driver_app staff_app; do
-  echo "=== Building hardened release APK for ${app} ==="
+build_app() {
+  local app="$1"
+  local pkg="$2"
+  echo "=== Building hardened release APK for ${app} (${pkg}) ==="
+  if [[ ! -f "${ROOT_DIR}/apps/${app}/android/key.properties" && -z "${KEYSTORE_PATH:-}" ]]; then
+    echo "ERROR: Missing signing config for ${app} (provide android/key.properties or KEYSTORE_PATH)." >&2
+    exit 1
+  fi
   (
     cd "${ROOT_DIR}/apps/${app}"
     flutter pub get
     flutter build apk --release \
       --obfuscate \
       --split-debug-info="${OUT_DIR}/symbols/${app}" \
+      --dart-define="RASP_ANDROID_PACKAGE_NAME=${pkg}" \
       "${COMMON_DEFINES[@]}"
   )
-done
+}
+
+build_app "driver_app" "com.techtwo.restosystem.driver"
+build_app "staff_app" "com.techtwo.restosystem.staff"
 
 echo ""
 echo "Done. IMPORTANT: Archive ${OUT_DIR}/symbols/ OUTSIDE Git for crash symbolication."

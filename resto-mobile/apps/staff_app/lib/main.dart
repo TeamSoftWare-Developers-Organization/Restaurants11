@@ -18,7 +18,7 @@ void main() {
 
   late final StaffController controller;
   final threatGuard = ThreatGuardController(
-    service: NoopRaspSecurityService(),
+    service: raspPolicy.enabled ? FreeRaspService() : NoopRaspSecurityService(),
     policy: raspPolicy,
     onCriticalThreat: (_) => controller.logout(),
   );

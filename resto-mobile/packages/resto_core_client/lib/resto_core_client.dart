@@ -1,5 +1,6 @@
 export 'src/config.dart';
 export 'src/errors.dart';
+export 'src/freerasp_service.dart';
 export 'src/graphql_client.dart';
 export 'src/logger.dart';
 export 'src/minor_money.dart';
