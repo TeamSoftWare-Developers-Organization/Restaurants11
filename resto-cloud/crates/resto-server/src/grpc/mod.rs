@@ -1,3 +1,5 @@
+pub mod cert_identity;
+
 pub mod proto {
     tonic::include_proto!("resto.v1");
 }
@@ -47,6 +49,7 @@ pub struct GrpcConfig {
     pub tls_key_path: Option<String>,
     pub client_ca_path: Option<String>,
     pub allow_insecure_local: bool,
+    pub require_cert_tenant_claim: bool,
     pub max_decoding_bytes: usize,
 }
 
@@ -57,6 +60,7 @@ impl fmt::Debug for GrpcConfig {
             .field("tls_configured", &(self.tls_cert_path.is_some() && self.tls_key_path.is_some()))
             .field("client_ca_configured", &self.client_ca_path.is_some())
             .field("allow_insecure_local", &self.allow_insecure_local)
+            .field("require_cert_tenant_claim", &self.require_cert_tenant_claim)
             .field("max_decoding_bytes", &self.max_decoding_bytes)
             .finish()
     }
@@ -89,6 +93,10 @@ impl GrpcConfig {
             .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let require_cert_tenant_claim = env::var("GRPC_REQUIRE_CERT_TENANT_CLAIM")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(run_env != "local_dev");
+
         let max_decoding_bytes = env::var("GRPC_MAX_DECODING_BYTES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -101,6 +109,7 @@ impl GrpcConfig {
             tls_key_path,
             client_ca_path,
             allow_insecure_local,
+            require_cert_tenant_claim,
             max_decoding_bytes,
         };
         cfg.validate(run_env)?;
@@ -294,6 +303,19 @@ impl OrderSyncService for OrderSyncSvc {
             self.state.config.jwt_secret.as_deref(),
             self.state.revocation.as_ref(),
             &request.get_ref().tenant_id,
+        )?;
+        let (allow_insecure, require_claim) = self
+            .state
+            .config
+            .grpc
+            .as_ref()
+            .map(|g| (self.state.config.run_env == "local_dev" && g.allow_insecure_local, g.require_cert_tenant_claim))
+            .unwrap_or((self.state.config.run_env == "local_dev", self.state.config.run_env != "local_dev"));
+        cert_identity::verify_peer_cert_tenant(
+            request.peer_certs().as_deref().map(|v| v.as_slice()),
+            user.tenant_id.as_uuid(),
+            allow_insecure,
+            require_claim,
         )?;
 
         let req = request.into_inner();
@@ -505,6 +527,19 @@ impl KitchenStreamService for KitchenStreamSvc {
             self.state.revocation.as_ref(),
             &request.get_ref().tenant_id,
         )?;
+        let (allow_insecure, require_claim) = self
+            .state
+            .config
+            .grpc
+            .as_ref()
+            .map(|g| (self.state.config.run_env == "local_dev" && g.allow_insecure_local, g.require_cert_tenant_claim))
+            .unwrap_or((self.state.config.run_env == "local_dev", self.state.config.run_env != "local_dev"));
+        cert_identity::verify_peer_cert_tenant(
+            request.peer_certs().as_deref().map(|v| v.as_slice()),
+            user.tenant_id.as_uuid(),
+            allow_insecure,
+            require_claim,
+        )?;
         let tenant_filter = user.tenant_id.to_string();
         let branch_filter = request.into_inner().branch_id.trim().to_string();
 
@@ -543,6 +578,19 @@ impl DriverDispatchStreamService for DriverDispatchStreamSvc {
             self.state.config.jwt_secret.as_deref(),
             self.state.revocation.as_ref(),
             &request.get_ref().tenant_id,
+        )?;
+        let (allow_insecure, require_claim) = self
+            .state
+            .config
+            .grpc
+            .as_ref()
+            .map(|g| (self.state.config.run_env == "local_dev" && g.allow_insecure_local, g.require_cert_tenant_claim))
+            .unwrap_or((self.state.config.run_env == "local_dev", self.state.config.run_env != "local_dev"));
+        cert_identity::verify_peer_cert_tenant(
+            request.peer_certs().as_deref().map(|v| v.as_slice()),
+            user.tenant_id.as_uuid(),
+            allow_insecure,
+            require_claim,
         )?;
 
         let is_driver = user.role.eq_ignore_ascii_case("DRIVER");
@@ -679,6 +727,7 @@ mod tests {
             tls_key_path: None,
             client_ca_path: None,
             allow_insecure_local: true,
+            require_cert_tenant_claim: false,
             max_decoding_bytes: DEFAULT_MAX_DECODING_BYTES,
         };
         assert!(cfg.validate("production").is_err());
@@ -751,8 +800,10 @@ mod tests {
             .unwrap()
             .signed_by(&srv_kp, &ca_cert, &ca_key)
             .unwrap();
+        let tid_a = TenantId::new_v4();
+        let tid_b = TenantId::new_v4();
         let cli_kp = KeyPair::generate().unwrap();
-        let cli_c = CertificateParams::new(vec!["tenant-client".to_string()])
+        let cli_c = CertificateParams::new(vec![format!("tenant-{tid_a}")])
             .unwrap()
             .signed_by(&cli_kp, &ca_cert, &ca_key)
             .unwrap();
@@ -796,8 +847,6 @@ mod tests {
             .expect("valid mTLS client should connect");
 
         let mut client = KitchenStreamServiceClient::new(channel);
-        let tid_a = TenantId::new_v4();
-        let tid_b = TenantId::new_v4();
         let (access_a, _) = issue_token_pair(SECRET, Uuid::new_v4(), tid_a, "MANAGER", false).unwrap();
 
         let mut req = Request::new(StreamKitchenOrdersRequest {

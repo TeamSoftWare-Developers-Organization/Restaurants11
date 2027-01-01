@@ -73,3 +73,21 @@ TEST_DATABASE_URL="postgresql://resto_app_rw:PASS@127.0.0.1:5432/restoerp" \
   openssl req -newkey ed25519 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 90
   ```
+
+## هوية المستأجر داخل شهادات mTLS (`step-ca` / gRPC)
+
+يطابق خادم `Tonic gRPC` (`OrderSyncService` و`KitchenStreamService` و`DriverDispatchStreamService`) هوية المستأجر في شهادة العميل الورقية (`peer_certs()[0]`) مع `tenant_id` داخل `JWT` ورسالة الطلب.
+
+### الصيغ المعتمدة
+- **`SAN URI` (مُوصى به):** `urn:restoerp:tenant:<uuid>`
+- **`SAN DNS`:** `tenant-<uuid>`
+- **`Subject CN`:** `tenant:<uuid>`
+
+### متغير البيئة
+- **`GRPC_REQUIRE_CERT_TENANT_CLAIM`:** الافتراضي `true` خارج `local_dev` (يرفض الشهادات التي لا تحمل ادعاء مستأجر بـ `PermissionDenied`). يمكن ضبطه مؤقتاً إلى `false` أثناء ترحيل الشهادات فقط، لكن **متى وُجد ادعاء صالح في الشهادة تُفرَض مطابقته دائماً مع `JWT` والطلب**.
+
+### مثال توليد شهادة اختبار عبر `step`
+```bash
+step ca certificate "tenant:<TENANT_UUID>" client.crt client.key \
+  --san "urn:restoerp:tenant:<TENANT_UUID>"
+```
