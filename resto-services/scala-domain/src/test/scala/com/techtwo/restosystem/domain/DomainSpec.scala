@@ -95,17 +95,22 @@ class DomainSpec extends AnyFunSuite:
   }
 
   test("LedgerCrypto matches shared docs/test-vectors/ledger_v1.json") {
-    val path = java.nio.file.Paths.get("..", "..", "docs", "test-vectors", "ledger_v1.json")
-    if java.nio.file.Files.exists(path) then
-      val raw = java.nio.file.Files.readString(path, StandardCharsets.UTF_8)
-      val (_, entry) = LedgerCrypto.computeEntryHash(
-        "550e8400-e29b-41d4-a716-446655440000",
-        1L,
-        "OFFLINE_ORDER",
-        "11111111-1111-1111-1111-111111111111",
-        """{"total":"12.50"}""",
-        LedgerCrypto.GenesisPrevHash,
-        1735747200000L
-      )
-      assert(raw.contains(entry), "shared ledger_v1.json must contain matching Scala entry_hash")
+    val candidates = List(
+      java.nio.file.Paths.get("..", "..", "docs", "test-vectors", "ledger_v1.json"),
+      java.nio.file.Paths.get("..", "docs", "test-vectors", "ledger_v1.json"),
+      java.nio.file.Paths.get("docs", "test-vectors", "ledger_v1.json")
+    )
+    val pathOpt = candidates.find(java.nio.file.Files.exists(_))
+    assert(pathOpt.isDefined, s"docs/test-vectors/ledger_v1.json not found from cwd=${java.nio.file.Paths.get("").toAbsolutePath}")
+    val raw = java.nio.file.Files.readString(pathOpt.get, StandardCharsets.UTF_8)
+    val (_, entry) = LedgerCrypto.computeEntryHash(
+      "550e8400-e29b-41d4-a716-446655440000",
+      1L,
+      "OFFLINE_ORDER",
+      "11111111-1111-1111-1111-111111111111",
+      """{"total":"12.50"}""",
+      LedgerCrypto.GenesisPrevHash,
+      1735747200000L
+    )
+    assert(raw.contains(entry), "shared ledger_v1.json must contain matching Scala entry_hash")
   }
