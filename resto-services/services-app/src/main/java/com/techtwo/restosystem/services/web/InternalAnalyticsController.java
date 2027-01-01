@@ -43,10 +43,10 @@ public class InternalAnalyticsController {
                 scala.math.BigDecimal.javaBigDecimal2bigDecimal(req.deductibleLiabilities()),
                 scala.math.BigDecimal.javaBigDecimal2bigDecimal(req.goldPricePerGramLyd()),
                 req.nisabGoldGrams() == null
-                        ? scala.math.BigDecimal.apply(85)
+                        ? scala.math.BigDecimal.javaBigDecimal2bigDecimal(BigDecimal.valueOf(85))
                         : scala.math.BigDecimal.javaBigDecimal2bigDecimal(req.nisabGoldGrams()),
                 req.zakatRate() == null
-                        ? scala.math.BigDecimal.apply("0.025")
+                        ? scala.math.BigDecimal.javaBigDecimal2bigDecimal(new BigDecimal("0.025"))
                         : scala.math.BigDecimal.javaBigDecimal2bigDecimal(req.zakatRate()),
                 req.currency() == null ? "LYD" : req.currency()
         );
@@ -78,7 +78,10 @@ public class InternalAnalyticsController {
                         ))
                         .toList()
         ).toList();
-        var report = BcgMatrixClassifier.classify(scalaItems, scala.math.BigDecimal.apply("0.70"));
+        var report = BcgMatrixClassifier.classify(
+                scalaItems,
+                scala.math.BigDecimal.javaBigDecimal2bigDecimal(new BigDecimal("0.70"))
+        );
         var outItems = CollectionConverters.asJava(report.items()).stream()
                 .map(x -> Map.of(
                         "itemId", x.itemId(),
