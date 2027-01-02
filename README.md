@@ -2,7 +2,7 @@
 
 [![Next.js](https://img.shields.io/badge/Next.js-16.1.5-black?logo=next.js)](https://nextjs.org/)
 [![React](https://img.shields.io/badge/React-19.0-61DAFB?logo=react)](https://react.dev/)
-[![Electron](https://img.shields.io/badge/Electron-Desktop_Suite-47848F?logo=electron)](https://www.electronjs.org/)
+[![Tauri](https://img.shields.io/badge/Tauri_v2-Desktop_Suite-24C8DB?logo=tauri)](https://tauri.app/)
 [![Bun](https://img.shields.io/badge/Bun-1.4+-black?logo=bun)](https://bun.sh/)
 [![Django Ninja](https://img.shields.io/badge/Django_Ninja-REST_API-092E20?logo=django)](https://django-ninja.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Ready-336791?logo=postgresql)](https://www.postgresql.org/)
@@ -56,11 +56,11 @@ A modern, cloud-ready and standalone desktop-capable Restaurant Enterprise Resou
   - **Instant Visibility & Sleep-Wakeup Synchronization:** Frontend utilizes `visibilitychange` and `focus` event listeners coupled with absolute target timestamps to immediately reflect real-world elapsed time and lock expired sessions upon laptop lid opening or waking from sleep.
   - **SuperDev Test Controls:** Instant 1-click launch of a new 1-hour trial, simulation of trial expiration to test the lock screen, and one-click restoration of permanent lifetime activation.
 
-#### 3. 🖥️ Standalone Desktop Suite (Electron .exe & Silent Launcher)
+#### 3. 🖥️ Standalone Desktop Suite (Tauri v2 Windows Installer)
 - **Native Windows Desktop Installer (`dist/RestoERP Setup 1.0.0.exe`):** Pre-compiled 64-bit installer with desktop shortcuts, system tray controls, and seamless offline installation bundled directly in the repository.
-- **Clean Frameless Interface & Custom Controls:** Desktop app operates in a clean, modern frameless window with native custom window controls (`ElectronWindowControls`), removing redundant menu bars and browser prompts.
+- **Clean Frameless Interface & Custom Controls:** Desktop app operates in a clean, modern frameless window with native custom window controls (native WebView2/Tauri v2 window), removing redundant menu bars and browser prompts.
 - **Automated Dependency Setup (`install_system.bat`):** Automated installation script that checks for and installs Bun runtime, Python dependencies, and project requirements in one run.
-- **Intelligent Dual-Mode API Routing (`api.ts`):** Automatically routes requests to local Django backend (`http://127.0.0.1:8000/api`) when running on localhost or inside Electron, while preserving cloud URLs (`restaurants11.onrender.com`) in production.
+- **Intelligent Dual-Mode API Routing (`api.ts`):** Automatically routes requests to local Django backend (`http://127.0.0.1:8000/api`) when running on localhost or inside Tauri v2, while preserving cloud URLs (`restaurants11.onrender.com`) in production.
 - **Enhanced CORS & Security Headers:** Explicit backend CORS support for custom developer headers (`X-SuperDev-Device-Token`, `X-Device-Machine-Id`) with 15-second request timeouts to prevent connection drops.
 - **Native Desktop App Window (`run_app.pyw` via pywebview & WebView2):** Runs the system in a true native Windows desktop window without any browser bars, URLs, or tabs, and automatically shuts down all background processes (Django, Next.js, Bun) upon closing.
 - **One-Click Silent System Installer (`setup_system.bat`):** Sets up embedded/portable PostgreSQL, initializes database cluster, applies migrations, seeds demo users, builds frontend, and creates a clean desktop shortcut (`Smart Restaurant ERP.lnk`) with zero client configuration.
@@ -162,11 +162,34 @@ A modern, cloud-ready and standalone desktop-capable Restaurant Enterprise Resou
 
 ---
 
+## التقنيات المعتمدة والمحدَّثة حديثاً (Tech Stack)
+
+> تم استبدال **Electron.js** بالكامل بـ **Tauri v2** لعميل سطح المكتب (Windows)، وتحديث منظومة الخادم والخدمات والجوال وفق الخط الأساسي **`main @ 8add8f3`**.
+
+| الطبقة / المكون | التقنيات والأدوات المعتمدة | الدور الأساسي |
+| :--- | :--- | :--- |
+| **الخادم الأساسي (`resto-cloud`)** | `Rust` · `Axum 0.8` · `tokio 1` · `sqlx 0.8` · `Async-GraphQL 7` · `Tonic gRPC 0.12` | بوابة GraphQL محصّنة (تعطيل Introspection، `depth(6)`، `complexity(100)`)، مزامنة أوفلاين وبث KDS/السائقين عبر gRPC، وخدمات التوصيل والولاء والعهدة والاشتراكات (`CASH` و`BANK_TRANSFER` فقط — بدون بوابات دفع خارجية). |
+| **الأمان وعزل البيانات والتشفير** | `PostgreSQL 17` (`RLS`، هجرات `0001..0008`، دور `resto_app_rw`) · `OpenBao` (`AppRole` + محرك `Transit` / `Ed25519` + أسرار DB الديناميكية) · `mTLS` · `x509-parser 0.16` (`cert_identity.rs`) | عزل كامل للمستأجرين، سلسلة تدقيق مشفّرة (`audit_hash_chain` + `tenant_chain_heads` + `Merkle Root`)، التحقق من هوية المستأجر في شهادات العميل (`SAN URI` / `SAN DNS` / `Subject CN` + `GRPC_REQUIRE_CERT_TENANT_CLAIM`)، تراخيص `RS2.*` (`Ed25519`)، وتوقيع QR الاستلام `RQR1.*` بـ `HMAC`. |
+| **المراسلة والتخزين المؤقت والأرشفة** | `Redis` · `RabbitMQ` (`resto.events.topic`) · `Cloudflare R2` | القفل الذري لطلبات التوصيل (مع تحديث شرطي احتياطي في PostgreSQL عند تعطل Redis)، أحداث `order.delivered.loyalty` و`q.order.ai.analytics` (`order.ai.analytics`)، وحفظ إثباتات الطابع الزمني `.ots`. |
+| **الخدمات المساندة (`resto-services`)** | `Spring Boot 3.4.3` · `Scala 3.3.4` · `Spring Batch` · `OpenTimestamps` (`.ots`) · `Spring AI 1.0.0-M6` | حسابات الزكاة ومصفوفة BCG، التثبيت اليومي لجذور Merkle (`dailyMerkleAnchorJob`)، وموجز `ExecutiveBriefService` (وضع `Fail-Closed` مع `openai`/`gemini` وخلوّ الطلب من PII). |
+| **عميل سطح المكتب (بديل Electron.js)** | `Tauri v2` · `ed25519-dalek 2` · `SQLCipher` (`Outbox`) · `DPAPI` · `ESC/POS 80mm` · `ZKTeco` (منفذ `4370`) | تطبيق كاشير Windows أصلي أخف وأكثر أماناً، تحقق محلي من تراخيص `RS2.*`، تخزين أوفلاين مشفّر، طباعة حرارية، وتكامل أجهزة البصمة. |
+| **تطبيقات الجوال (`resto-mobile`)** | `Flutter 3.50.2` · `Dart 3.14.2` · `freerasp 9.2.1` (`certificateHashes`/`appBundleIds`/`appTeamId`) · `AGP 9.3.1` · `R8` + `--obfuscate` · `FLAG_SECURE` · `SSL Pinning` · `flutter_secure_storage 9.2.4` · `mobile_scanner 6.0.11` · `FCM` | تطبيقَي `driver_app` و`staff_app` والحزمة المشتركة `resto_core_client` (`minSdk = 23`، توقيع `release` Fail-Closed عبر `key.properties` أو متغيرات البيئة، حجب لقطات الشاشة عبر `MethodChannel("com.techtwo.resto/screen_security")`، وقواعد `network_security_config.xml` و`data_extraction_rules.xml`). |
+| **الواجهة الأمامية والوحدات القائمة** | `restaurant-frontend` (`Next.js 16.1.5` / `React 19.2.3` / `TypeScript`) · وحدات `Django` القائمة (`Pillow`، `Decimal`، `ZATCA` في `qr_generator.py`) | واجهة الويب (شاملة `/custody` و`/loyalty`)، التحقق من الصور عبر `img.verify()`، أقفال `select_for_update()`، وتوليد رموز ZATCA بترميز UTF-8 وحد 255 بايت مع `UTC` و`Decimal`. |
+| **الشبكة والبنية التحتية** | `Headscale` · `step-ca` · `NGinx TLS Passthrough` (منفذ `50051`) | عزل المنافذ الداخلية (`8200` / `5432` / `8090`) داخل شبكة خاصة، إصدار شهادات `mTLS` للمستأجرين، وتمرير TLS المباشر إلى خادم `Tonic gRPC`. |
+| **التكامل المستمر (CI/CD)** | `GitHub Actions` (4 مسارات خضراء) | `Build Windows Installer (Tauri)` · `Build & Test Resto Cloud (Rust + Live PostgreSQL RLS)` (حاوية `postgres:17` حية) · `Build & Test Resto Services (JVM)` · `Build & Test Resto Mobile (Flutter + Android Release R8/Obfuscate)`. |
+
+### ضوابط الأمان وأدوات الفحص ومناورة `#31` (خارج تبعيات التشغيل الإنتاجي)
+- **فحص التشفير والضبابية والعقود:** `cargo test` · `cargo-fuzz` (معزول في `resto-cloud/fuzz/`) · `rcgen` · `JUnit` · `ScalaTest` · `flutter test` · متجهات `docs/test-vectors/ledger_v1.json`.
+- **أدوات التدقيق والمناورة الميدانية (`#31`):** `Gitleaks` (فحص الأسرار) · `mitmproxy` (اختبار رفض MITM عبر `SSL Pinning`).
+- **حالة الدفع الإلكتروني:** لا توجد بوابات دفع إلكتروني خارجية في `resto-cloud` — الاشتراكات تعتمد `CASH` و`BANK_TRANSFER` فقط.
+
+---
+
 ## 🛠️ Tech Stack
 
 ### Frontend Architecture
 - **Framework:** [Next.js](https://nextjs.org/) 16.x (App Router, Turbopack, React 19)
-- **Desktop Runtime:** [Electron](https://www.electronjs.org/) 35.x & Electron Builder
+- **Desktop Runtime:** [Tauri v2](https://tauri.app/) (NSIS Windows Installer, replacing Electron.js)
 - **Package Manager:** [Bun](https://bun.sh/) (Fast runtime & package manager)
 - **Language:** TypeScript
 - **Styling:** Tailwind CSS (Modern Grid/Flexbox, Dark & Light Mode tokens)
@@ -241,7 +264,7 @@ bun run start
 
 ---
 
-### 4. Desktop Application & Electron Setup
+### 4. Desktop Application (Tauri v2 — replaces Electron.js)
 ```bash
 # Root directory
 cd ..
@@ -278,7 +301,7 @@ python manage.py seed_demo_users
 
 ## 🇸🇦 نظام إدارة المطاعم المتكامل الذكي (باللغة العربية)
 
-نظام سحابي ومكتبي متكامل ومتقدم لإدارة المنشآت والمطاعم ونقاط البيع السريعة، مدعوم بأحدث خوارزميات **الذكاء الاصطناعي (AI)** لتحليل البيانات، كشف الاحتيال، التنبؤ بالمخزون، توليد أوامر الشراء المؤتمتة، جدولة نزول الأطباق بالتزامن في المطبخ، حماية الحجوزات، وهندسة المنيو، مع دعم التشغيل المكتبي المستقل عبر **Electron**، والتهيئة التلقائية الفورية لقواعد بيانات **PostgreSQL** بنقرة واحدة، ومحرك ترخيص عتادي مشفر بالوقت الفعلي المطلق حصري للمطورين الفائقين **ظافر وأيوب (SuperDev)**.
+نظام سحابي ومكتبي متكامل ومتقدم لإدارة المنشآت والمطاعم ونقاط البيع السريعة، مدعوم بأحدث خوارزميات **الذكاء الاصطناعي (AI)** لتحليل البيانات، كشف الاحتيال، التنبؤ بالمخزون، توليد أوامر الشراء المؤتمتة، جدولة نزول الأطباق بالتزامن في المطبخ، حماية الحجوزات، وهندسة المنيو، مع دعم التشغيل المكتبي المستقل عبر **Tauri v2** (بديل Electron.js)، والتهيئة التلقائية الفورية لقواعد بيانات **PostgreSQL** بنقرة واحدة، ومحرك ترخيص عتادي مشفر بالوقت الفعلي المطلق حصري للمطورين الفائقين **ظافر وأيوب (SuperDev)**.
 
 ---
 
@@ -315,9 +338,9 @@ python manage.py seed_demo_users
 
 #### 3. 🖥️ تطبيق سطح المكتب المستقل (Desktop Suite)
 - **حزمة تثبيت ويندوز الرسمية (`dist/RestoERP Setup 1.0.0.exe`):** ملف تثبيت مدمج ومرفوع مباشرة على المستودع جاهز للتنصيب على أجهزة نقاط البيع التي تعمل بنظام ويندوز 10/11 مع اختصارات سطح المكتب.
-- **واجهة مدمجة بدون إطارات (Frameless Window):** تشغيل التطبيق في نافذة حديثة متكاملة مع إزالة شريط القوائم التقليدي وإضافة عناصر تحكم علوية مخصصة (`ElectronWindowControls`).
+- **واجهة مدمجة بدون إطارات (Frameless Window):** تشغيل التطبيق في نافذة حديثة متكاملة مع إزالة شريط القوائم التقليدي وإضافة عناصر تحكم علوية مخصصة (نافذة Tauri v2 / WebView2 الأصلية).
 - **مثبت البرمجيات المؤتمت (`install_system.bat`):** سكريبت تنصيب فوري يقوم بفحص وتثبيت بيئة Bun ومكتبات بايثون وإعداد المشروع بضغطة زر واحدة.
-- **التوجيه الذكي للاتصال (Dual-Mode API Routing):** توجيه تلقائي ذكي إلى خادم Django المحلي (`http://127.0.0.1:8000/api`) عند التشغيل على localhost أو عبر تطبيق Electron مع حفظ مسار السحابة في الإنتاج.
+- **التوجيه الذكي للاتصال (Dual-Mode API Routing):** توجيه تلقائي ذكي إلى خادم Django المحلي (`http://127.0.0.1:8000/api`) عند التشغيل على localhost أو عبر تطبيق سطح المكتب (Tauri v2) مع حفظ مسار السحابة في الإنتاج.
 - **دعم ترويسات CORS المخصصة وحماية الشبكة:** السماح الشامل بترويسات التحقق العتادية (`X-SuperDev-Device-Token`, `X-Device-Machine-Id`) في إعدادات Django وضبط مهلة استجابة 15 ثانية لمنع أخطاء الشبكة.
 - **نافذة تطبيق مكتبية أصلية (`run_app.pyw` عبر pywebview):** تشغيل النظام كنافذة برنامج حقيقي بدون أشرطة عناوين أو تبويبات متصفح نهائياً، معتمدة على محرك Microsoft Edge WebView2، مع إغلاق آلي لكافة خوادم الباك إند والفرونت إند في الخلفية بمجرد إغلاق نافذة البرنامج.
 - **سكريبت التثبيت الشامل بنقرة واحدة (`setup_system.bat`):** تثبيت وإعداد ذاتي صامت يقوم بتهيئة عنقود قاعدة بيانات PostgreSQL المدمجة/المحمولة، وتطبيق الهجرات، وزرع المستخدمين التجريبيين، وبناء حزمة الإنتاج للواجهة، وتوليد اختصار على سطح المكتب (`Smart Restaurant ERP.lnk`).
