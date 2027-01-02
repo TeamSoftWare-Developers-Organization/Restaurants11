@@ -3,14 +3,17 @@ set -euo pipefail
 
 # ==============================================================================
 # RestoERP — Staging Deployment & Maneuver #31 Live Evidence Script
-# Baseline : origin/main @ 486b44a (includes bc310e4 scripts + maneuver_31_runbook.md)
+# Baseline : origin/main @ d90b591 (includes bc310e4 + 2bd7dec + 15a30ff + optional improvements)
 # Purpose  : Orchestrate Staging verification and collect sanitized evidence logs
 #            for Maneuver #31 (v3) without storing secrets, passwords, or JWTs.
+#            Optionally inspect/verify post-15a30ff improvements (Part B).
 # ==============================================================================
 
 # --- Configurable Environment Variables (override before running) ---
-STAGING_HOST="${STAGING_HOST:-}"                 # Headscale IP or hostname of Staging server
-STAGING_SSH_USER="${STAGING_SSH_USER:-}"         # SSH user for Staging host
+REPO_DIR="${REPO_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+STAGING_SSH="${STAGING_SSH:-}"                   # Optional: e.g. user@staging-headscale-ip
+STAGING_HOST="${STAGING_HOST:-}"                 # Optional: Headscale IP or hostname (if STAGING_SSH unset)
+STAGING_SSH_USER="${STAGING_SSH_USER:-}"         # Optional: SSH user (if STAGING_SSH unset)
 STAGING_REPO_DIR="${STAGING_REPO_DIR:-/opt/restoerp}"
 STAGING_PUBLIC_IP="${STAGING_PUBLIC_IP:-}"       # External/non-Headscale IP to verify port blocking
 
@@ -23,6 +26,13 @@ TENANT_A_CERT="${TENANT_A_CERT:-}"               # Client cert for Tenant A (ste
 TENANT_A_KEY="${TENANT_A_KEY:-}"                 # Client key for TENANT_A_CERT (optional)
 GRPC_AUTHORITY="${GRPC_AUTHORITY:-}"             # Optional TLS authority override if connecting by IP
 
+APPLY_IMPROVEMENTS="${APPLY_IMPROVEMENTS:-0}"    # Set to 1 to inspect optional improvements (Part B)
+RUN_TESTS="${RUN_TESTS:-0}"                      # Set to 1 to run cargo/flutter tests when APPLY_IMPROVEMENTS=1
+
+if [[ -z "$STAGING_SSH" && -n "$STAGING_HOST" && -n "$STAGING_SSH_USER" ]]; then
+  STAGING_SSH="${STAGING_SSH_USER}@${STAGING_HOST}"
+fi
+
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/maneuver31_evidence_${TS}}"
 mkdir -p "$EVIDENCE_DIR"
@@ -33,6 +43,7 @@ OPENBAO_LOG="${EVIDENCE_DIR}/01_openbao_bootstrap.log"
 PG_LOG="${EVIDENCE_DIR}/02_postgres_role_tls.log"
 PORTS_LOG="${EVIDENCE_DIR}/03_port_block_check.log"
 GRPC_LOG="${EVIDENCE_DIR}/04_grpc_mtls_check.log"
+IMP_LOG="${EVIDENCE_DIR}/05_optional_improvements.log"
 
 : > "$SUMMARY_LOG"
 
@@ -55,25 +66,25 @@ log_summary "Evidence Dir    : ${EVIDENCE_DIR}"
 # ------------------------------------------------------------------------------
 # Step 1 & 2: OpenBao Bootstrap (p2) + PostgreSQL Role & TLS Check (p3 / a1_1)
 # ------------------------------------------------------------------------------
-if [[ -n "$STAGING_HOST" && -n "$STAGING_SSH_USER" ]]; then
-  log_summary "[1/4] Executing remote Staging bootstrap & PostgreSQL checks via SSH (${STAGING_SSH_USER}@${STAGING_HOST})..."
+if [[ -n "$STAGING_SSH" ]]; then
+  log_summary "[1/4] Executing remote Staging bootstrap & PostgreSQL checks via SSH (${STAGING_SSH})..."
 
   {
     echo "=== Remote Git Commit ==="
-    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "git -C '${STAGING_REPO_DIR}' rev-parse --short HEAD 2>/dev/null || true"
+    ssh "$STAGING_SSH" "git -C '${STAGING_REPO_DIR}' rev-parse --short HEAD 2>/dev/null || true"
     echo "=== Running infra/openbao/bootstrap_staging_secrets.sh ==="
-    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "RUN_ENV=prod bash '${STAGING_REPO_DIR}/infra/openbao/bootstrap_staging_secrets.sh'"
+    ssh "$STAGING_SSH" "RUN_ENV=prod bash '${STAGING_REPO_DIR}/infra/openbao/bootstrap_staging_secrets.sh'"
   } 2>&1 | redact_line | tee "$OPENBAO_LOG"
   log_summary "Saved: $OPENBAO_LOG (feeds p2)"
 
   {
     echo "=== Running infra/postgres/verify_staging_role_tls.sh ==="
-    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "bash '${STAGING_REPO_DIR}/infra/postgres/verify_staging_role_tls.sh'"
+    ssh "$STAGING_SSH" "RUN_ENV=prod bash '${STAGING_REPO_DIR}/infra/postgres/verify_staging_role_tls.sh'"
   } 2>&1 | redact_line | tee "$PG_LOG"
   log_summary "Saved: $PG_LOG (feeds p3 / a1_1)"
 else
-  log_summary "[1/4] STAGING_HOST / STAGING_SSH_USER not set — running local checks if repo scripts exist..."
-  LOCAL_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  log_summary "[1/4] STAGING_SSH (or STAGING_HOST / STAGING_SSH_USER) not set — running local checks if repo scripts exist..."
+  LOCAL_ROOT="$REPO_DIR"
 
   if [[ -f "${LOCAL_ROOT}/infra/openbao/bootstrap_staging_secrets.sh" ]]; then
     {
@@ -91,7 +102,7 @@ else
   if [[ -f "${LOCAL_ROOT}/infra/postgres/verify_staging_role_tls.sh" ]]; then
     {
       echo "=== Running infra/postgres/verify_staging_role_tls.sh ==="
-      bash "${LOCAL_ROOT}/infra/postgres/verify_staging_role_tls.sh"
+      RUN_ENV=prod bash "${LOCAL_ROOT}/infra/postgres/verify_staging_role_tls.sh"
     } 2>&1 | redact_line | tee "$PG_LOG"
     log_summary "Saved: $PG_LOG (feeds p3 / a1_1)"
   else
@@ -149,5 +160,46 @@ log_summary "[3/4] Checking gRPC mTLS (50051) without client cert and inspecting
 } 2>&1 | redact_line | tee "$GRPC_LOG"
 log_summary "Saved: $GRPC_LOG (feeds a5_1)"
 
-log_summary "[4/4] Completed preflight & staging evidence collection."
+# ------------------------------------------------------------------------------
+# Part B: Optional Post-15a30ff Improvements Check (driver_settlements + geo:)
+# ------------------------------------------------------------------------------
+if [[ "$APPLY_IMPROVEMENTS" == "1" ]]; then
+  log_summary "[4/4] Inspecting optional improvements in ${REPO_DIR}..."
+  {
+    echo "=== Local HEAD ==="
+    git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true
+
+    echo "=== 1) driver_settlements in rls_and_security_integration.rs ==="
+    RLS_FILE="$(find "${REPO_DIR}/resto-cloud" -path '*rls_and_security_integration.rs' -print -quit 2>/dev/null || true)"
+    if [[ -n "$RLS_FILE" ]]; then
+      echo "File: $RLS_FILE"
+      grep -nE "driver_settlements|TRUNCATE|DELETE|UPDATE" "$RLS_FILE" || true
+    else
+      echo "rls_and_security_integration.rs not found in ${REPO_DIR}/resto-cloud"
+    fi
+
+    echo "=== 2) geo: / map launch in driver_app ==="
+    if [[ -d "${REPO_DIR}/resto-mobile/apps/driver_app" ]]; then
+      grep -rnE "geo:|launchUrl|canLaunchUrl|maps" "${REPO_DIR}/resto-mobile/apps/driver_app/lib" 2>/dev/null || true
+    else
+      echo "driver_app directory not found in ${REPO_DIR}/resto-mobile/apps/driver_app"
+    fi
+
+    if [[ "$RUN_TESTS" == "1" ]]; then
+      if [[ -d "${REPO_DIR}/resto-cloud" ]] && command -v cargo >/dev/null 2>&1; then
+        echo "=== Running cargo test (resto-cloud) ==="
+        (cd "${REPO_DIR}/resto-cloud" && cargo test --workspace)
+      fi
+      if [[ -d "${REPO_DIR}/resto-mobile/apps/driver_app" ]] && command -v flutter >/dev/null 2>&1; then
+        echo "=== Running flutter test (driver_app) ==="
+        (cd "${REPO_DIR}/resto-mobile/apps/driver_app" && flutter test)
+      fi
+    fi
+  } 2>&1 | redact_line | tee "$IMP_LOG"
+  log_summary "Saved: $IMP_LOG"
+else
+  log_summary "[4/4] Optional improvements skipped (set APPLY_IMPROVEMENTS=1 to inspect; RUN_TESTS=1 to run tests)."
+fi
+
+log_summary "Completed preflight & staging evidence collection."
 log_summary "Review logs in ${EVIDENCE_DIR} and paste sanitized outputs here to populate Maneuver #31 (v3)."
