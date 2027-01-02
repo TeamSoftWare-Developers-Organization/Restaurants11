@@ -14,13 +14,8 @@ export const getApiBaseUrl = (): string => {
         const port = window.location.port;
         const href = window.location.href;
 
-        // بيئة سطح المكتب (Tauri / Electron) أو ملف محلي: توجيه مباشر نحو السيرفر المحلي دائماً
-        const isTauri =
-            protocol === 'tauri:' ||
-            origin.includes('tauri.localhost') ||
-            '__TAURI_INTERNALS__' in window;
-
-        if (isTauri || protocol === 'file:' || origin === 'null' || href.startsWith('file:')) {
+        // بيئة ملف محلي: توجيه مباشر نحو السيرفر المحلي دائماً
+        if (protocol === 'file:' || origin === 'null' || href.startsWith('file:')) {
             return 'http://127.0.0.1:8000/api';
         }
 

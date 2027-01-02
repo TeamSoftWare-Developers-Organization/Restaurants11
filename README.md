@@ -10,10 +10,10 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17_RLS-336791?logo=postgresql)](https://www.postgresql.org/)
 [![OpenBao](https://img.shields.io/badge/OpenBao-Transit_%7C_AppRole-FFCF25)](https://openbao.org/)
 [![ZATCA Compliant](https://img.shields.io/badge/E--Invoicing-ZATCA_Phase_2-008080)](https://zatca.gov.sa/)
-[![CI/CD](https://img.shields.io/badge/GitHub_Actions-4%2F4_Passing-2EA44F?logo=github-actions)](#ci-cd--testing-pipeline)
+[![CI/CD](https://img.shields.io/badge/GitHub_Actions-3%2F3_Passing-2EA44F?logo=github-actions)](#ci-cd--testing-pipeline)
 [![Team](https://img.shields.io/badge/Team-TechTwo-blue.svg)](#license)
 
-A modern, cloud-native, multi-tenant, and standalone desktop-capable **Restaurant Enterprise Resource Planning (ERP)** and **Point of Sale (POS)** platform. Built on **Rust (`resto-cloud`)**, **Scala 3 + Spring Boot (`resto-services`)**, **Flutter (`resto-mobile`)**, **Tauri v2** (replacing Electron.js), **Next.js 16**, and **Django Ninja**, hardened with **PostgreSQL 17 RLS**, **OpenBao Transit/AppRole**, **mTLS (`x509-parser 0.16`)**, **OpenTimestamps (`.ots`)**, and **freerasp 9.2.1**.
+A modern, cloud-native, multi-tenant **Restaurant Enterprise Resource Planning (ERP)** and **Point of Sale (POS)** platform. Built on **Rust (`resto-cloud`)**, **Scala 3 + Spring Boot (`resto-services`)**, **Flutter (`resto-mobile`)**, **Next.js 16**, and **Django Ninja**, hardened with **PostgreSQL 17 RLS**, **OpenBao Transit/AppRole**, **mTLS (`x509-parser 0.16`)**, **OpenTimestamps (`.ots`)**, and **freerasp 9.2.1**.
 
 ---
 
@@ -27,7 +27,7 @@ A modern, cloud-native, multi-tenant, and standalone desktop-capable **Restauran
 
 ## 🏗️ Modern Tech Stack & Architecture
 
-> **Baseline:** `main @ 601ee6a` — **Electron.js** has been completely replaced by **Tauri v2** with a pure Rust core (`lib.rs`, free of `JobGuard` and `tauri_plugin_shell`).
+> **Baseline:** `main` — the desktop client (**Electron.js** and **Tauri v2**) has been removed; the platform focuses on the cloud backend (`resto-cloud`), auxiliary JVM services (`resto-services`), web frontend (`restaurant-frontend`), Django modules, and hardened Flutter mobile apps (`resto-mobile`).
 
 | Layer / Component | Technologies & Versions | Primary Role |
 | :--- | :--- | :--- |
@@ -39,7 +39,7 @@ A modern, cloud-native, multi-tenant, and standalone desktop-capable **Restauran
 | **Mobile Suite (`resto-mobile`)** | `Flutter 3.50.2` · `Dart 3.14.2` · `freerasp 9.2.1` (`certificateHashes`/`appBundleIds`/`appTeamId`) · `AGP 9.3.1` · `R8` + `--obfuscate` · `FLAG_SECURE` · `SSL Pinning` · `flutter_secure_storage 9.2.4` · `mobile_scanner 6.0.11` · `FCM` | `driver_app` and `staff_app` sharing `resto_core_client` (`minSdk = 23`, Fail-Closed release signing via `key.properties`/env vars, `MethodChannel("com.techtwo.resto/screen_security")`, `network_security_config.xml`, and `data_extraction_rules.xml`). |
 | **Frontend & Legacy Core Modules** | `restaurant-frontend` (`Next.js 16.1.5` / `React 19.2.3` / `TypeScript`) · `Django` (`Pillow`, `Decimal`, `ZATCA` in `qr_generator.py`) | Web ERP interface (including `/custody` and `/loyalty`), `img.verify()` logo checks, `select_for_update()` locking, and ZATCA TLV QR generation (`_truncate_utf8_bytes` 255-byte UTF-8 cap, `UTC`, `Decimal`, `ROUND_HALF_UP`). |
 | **Networking & Infrastructure** | `Headscale` · `step-ca` · `NGinx TLS Passthrough` (port `50051`) | Isolates internal ports (`8200` / `5432` / `8090`), issues tenant `mTLS` client certificates, and forwards raw TLS to `Tonic gRPC`. |
-| **CI/CD Pipelines** | `GitHub Actions` (4 pipelines) | `Windows Installer (Tauri)` · `Resto Cloud (Rust + Live PostgreSQL 17 RLS)` · `Resto Services (JVM: Scala 3 + Spring Boot)` · `Resto Mobile (Flutter + Android Release R8/Obfuscate)`. |
+| **CI/CD Pipelines** | `GitHub Actions` (3 pipelines) | `Resto Cloud (Rust + Live PostgreSQL 17 RLS)` · `Resto Services (JVM: Scala 3 + Spring Boot)` · `Resto Mobile (Flutter + Android Release R8/Obfuscate)`. |
 
 ### Security Controls & Verification Tooling (Non-Runtime)
 - **Automated Verification:** `cargo test` (including `field_integration.rs` 6/6 and unit tests 9/9 on `src-tauri`) · `cargo-fuzz` (`resto-cloud/fuzz/`) · `rcgen` · `JUnit` · `ScalaTest` · `flutter test` · shared crypto test vectors (`docs/test-vectors/ledger_v1.json`).
@@ -203,7 +203,7 @@ python manage.py seed_demo_users
 | **تطبيقات الجوال (`resto-mobile`)** | `Flutter 3.50.2` · `Dart 3.14.2` · `freerasp 9.2.1` (`certificateHashes`/`appBundleIds`/`appTeamId`) · `AGP 9.3.1` · `R8` + `--obfuscate` · `FLAG_SECURE` · `SSL Pinning` · `flutter_secure_storage 9.2.4` · `mobile_scanner 6.0.11` · `FCM` | تطبيقَي `driver_app` و`staff_app` والحزمة المشتركة `resto_core_client` (`minSdk = 23`، توقيع `release` Fail-Closed، حجب لقطات الشاشة عبر `MethodChannel("com.techtwo.resto/screen_security")`، وقواعد `network_security_config.xml` و`data_extraction_rules.xml`). |
 | **الواجهة الأمامية والوحدات القائمة** | `restaurant-frontend` (`Next.js 16.1.5` / `React 19.2.3` / `TypeScript`) · وحدات `Django` (`Pillow`، `Decimal`، `ZATCA` في `qr_generator.py`) | واجهة الويب (31/31 صفحة متضمنة `/custody` و`/loyalty`)، فحص الصور عبر `img.verify()`، أقفال `select_for_update()`، وتوليد رموز ZATCA بحد 255 بايت UTF-8 (`_truncate_utf8_bytes`) و`UTC` و`Decimal` (`ROUND_HALF_UP`). |
 | **الشبكة والبنية التحتية** | `Headscale` · `step-ca` · `NGinx TLS Passthrough` (منفذ `50051`) | عزل المنافذ الداخلية (`8200` / `5432` / `8090`) داخل شبكة خاصة، إصدار شهادات `mTLS` للمستأجرين، وتمرير TLS المباشر إلى `Tonic gRPC`. |
-| **التكامل المستمر (CI/CD)** | `GitHub Actions` (4 مسارات خضراء) | `Windows Installer (Tauri)` · `Resto Cloud (Rust + Live PostgreSQL 17 RLS)` · `Resto Services (JVM)` · `Resto Mobile (Flutter + Android Release R8/Obfuscate)`. |
+| **التكامل المستمر (CI/CD)** | `GitHub Actions` (3 مسارات خضراء) | `Resto Cloud (Rust + Live PostgreSQL 17 RLS)` · `Resto Services (JVM)` · `Resto Mobile (Flutter + Android Release R8/Obfuscate)`. |
 
 ### ضوابط الأمان وأدوات الفحص ومناورة `#31` (خارج تبعيات التشغيل الإنتاجي)
 - **التحقق والاختبارات:** `cargo test` (بما فيها `9` اختبارات وحدة + `6` في `field_integration.rs` لـ `src-tauri`) · `cargo-fuzz` (`resto-cloud/fuzz/`) · `rcgen` · `JUnit` · `ScalaTest` · `flutter test` · متجهات `docs/test-vectors/ledger_v1.json`.

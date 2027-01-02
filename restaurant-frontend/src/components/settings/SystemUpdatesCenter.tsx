@@ -141,19 +141,7 @@ export default function SystemUpdatesCenter() {
             return;
         }
 
-        // 1. المحاولة عبر أمر Tauri الأصلي (rundll32 / xdg-open)
-        try {
-            if (typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)) {
-                const { invoke } = await import('@tauri-apps/api/core');
-                await invoke('open_external_url', { url: target });
-                setActionNotice({ type: 'info', text: 'تم فتح الرابط في المتصفح الافتراضي.' });
-                return;
-            }
-        } catch {
-            // ننتقل للمحاولة عبر الخادم المحلي
-        }
-
-        // 2. المحاولة عبر الخادم المحلي Django (os.startfile على Windows)
+        // 1. المحاولة عبر الخادم المحلي Django (os.startfile على Windows)
         try {
             const res = await settingsService.openExternalUrl(target);
             setActionNotice({ type: 'info', text: res.message || 'تم فتح الرابط في المتصفح الافتراضي.' });

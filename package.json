@@ -7,17 +7,9 @@
   "license": "MIT",
   "scripts": {
     "start": "electron electron/main.js",
-    "desktop:dev": "electron electron/main.js",
     "frontend:build": "cd restaurant-frontend && npm run build",
     "backend:build": "restaurantsApi\\venv\\Scripts\\python.exe build_backend.py",
-    "build:all": "npm run frontend:build && npm run backend:build",
-    "desktop:pack": "electron-builder --dir",
-    "desktop:dist": "electron-builder --win nsis",
-    "desktop:portable": "electron-builder --win portable",
-    "tauri:info": "cd restaurant-frontend && npx tauri info",
-    "tauri:sidecar": "restaurantsApi\\venv\\Scripts\\python.exe build_backend.py --tauri",
-    "tauri:dev": "cd restaurant-frontend && npm run tauri dev",
-    "tauri:build": "npm run tauri:sidecar && cd restaurant-frontend && npm run tauri build"
+    "build:all": "npm run frontend:build && npm run backend:build"
   },
   "devDependencies": {
     "electron": "^33.4.11",
