@@ -1,7 +1,8 @@
 # محضر المناورة #31 (v3) — Restaurants11
 
 - **خط أساس التشغيل المحلي:** `origin/main @ 4447617` (`2027-01-02`)
-- **آخر تحديث للمستودع قبل هذه المسودة:** `origin/main @ 8edf690` (حفظ المحضر `124da86` ← تقرير `Gitleaks` الأولي `75e5e61` ← حذف سكربت التشخيص وإضافة `.gitleaks.toml` في `8af8277` ← تنقيح المحضر في `9b18e9d` ← اجتياز مسارات CI الثلاثة وتفعيل `Release Resto Mobile APK (Signed)` على `8edf690`)
+- **آخر تحديث للمستودع قبل هذه المسودة:** `origin/main @ 3a910bf` (حفظ المحضر `124da86` ← تقرير `Gitleaks` الأولي `75e5e61` ← حذف سكربت التشخيص وإضافة `.gitleaks.toml` في `8af8277` ← تنقيح المحضر في `9b18e9d` ← اجتياز مسارات CI الثلاثة وتفعيل `Release Resto Mobile APK (Signed)` على `8edf690` ← توثيق تدقيق أسرار GitHub في `3a910bf`)
+- **حالة الإغلاق المرحلي للمناورة #31:** **`8/36` مكتمل** (التحقق المحلي + مسارات CI الثلاثة الخضراء). تُؤجَّل رسمياً بنود VPS الحيّة (`a1_4`، `a5_1`، `a7_2`، `a7_3`، الجزء الحي من `a7_1`، واستخراج/إدخال `SSL_PINS_SHA256` والتثبيت النهائي لـ `a7_4`) لحين حجز وتجهيز خادم `p1` (المتاح حالياً استضافة واجهة الويب على Vercel فقط، ويُحظر استخدام بصمة شهادة Vercel في التطبيقات).
 - **مجلد الأدلة المنقّحة:** `/tmp/maneuver31_evidence_20270102T121941Z/` (`20270102T121941Z`)
 - **بيئة التشغيل:** بيئة محلية معزولة على **Fedora Linux 45** عبر `podman` مربوطة على `127.0.0.1` فقط (`restoerp-openbao:8200`، `restoerp-postgres:5434`، `restoerp-redis:6379`، `restoerp-rabbitmq:5672`)، دون المساس بـ PostgreSQL المحلي (`5432`) أو حاويات `skystore-*` أو استخدام VPS.
 
@@ -58,9 +59,14 @@
   - **بعد التنظيف (`origin/main @ 8af8277`):**
     - تم حذف `restaurantsApi/verify_token_manually.py` من `origin/main` وإضافة `.gitleaks.toml` (`useDefault = true` مع استثناء محصور بالإنذارين الكاذبين فقط).
     - فحص الشجرة الحالية (`dir`, `4,646,244 bytes` / `4.65 MB` في `949ms`): **`no leaks found` (`GITLEAKS_DIR_RC=0`)**.
-- **بنود ما قبل الإنتاج (`g4`):**
-  1. تدوير مفتاح API الذي ظهر سابقاً في المحادثة فوراً من لوحة تحكم المزوّد.
-  2. تنفيذ `ALTER USER` لكلمة مرور PostgreSQL الفعلية.
-  3. ضبط مفاتيح الإنتاج المستقلة في OpenBao على خادم الإنتاج (مع `postgres:17` الفعلي وحفظ `unseal keys` خارج الخادم).
-  4. إيقاف `ALLOW_LEGACY_HMAC_KEYS` بعد ترحيل العملاء القدامى.
-  5. *(مُنجز على `origin/main @ 8af8277`)* إتمام فحص `Gitleaks` وحذف `restaurantsApi/verify_token_manually.py` وإضافة `.gitleaks.toml` (`GITLEAKS_DIR_RC=0`)؛ يبقى فقط التأكد من تدوير `SECRET_KEY` القديم إذا كان قد استُخدم يوماً خارج التطوير المحلي (مع بقاء الالتزام `0706f4b` في تاريخ Git ما لم يُقرَّر تنظيف التاريخ).
+- **بنود ما قبل الإنتاج (`g4`) — مصنّفة حسب الاعتمادية:**
+  - **بنود مستقلة عن VPS:**
+    1. *(يدوي في لوحة تحكم المزوّد)* تدوير مفتاح API الذي ظهر سابقاً في المحادثة فوراً.
+    2. *(مُنجز على `origin/main @ 8af8277`)* إتمام فحص `Gitleaks` وحذف `restaurantsApi/verify_token_manually.py` وإضافة `.gitleaks.toml` (`GITLEAKS_DIR_RC=0`)؛ يبقى فقط تدوير `SECRET_KEY` القديم إذا كان قد استُخدم يوماً خارج التطوير المحلي.
+    3. *(محلياً خارج Git — `5 من 6` أسرار توقيع)* تجهيز `release.jks` ونسخته الاحتياطية المشفّرة خارج المستودع ورفع أسرار التوقيع الـ 5 (`ANDROID_KEYSTORE_BASE64`، `ANDROID_KEYSTORE_PASSWORD`، `ANDROID_KEY_ALIAS`، `ANDROID_KEY_PASSWORD`، `RASP_SIGNING_CERT_HASHES` بصيغة SHA-256 DER Base64) إلى GitHub Repository Secrets، مع إرجاء `SSL_PINS_SHA256` و`API_BASE_URL` و`SSL_PIN_ALLOWED_HOST` لحين تجهيز `:443` على `p1` (أو اعتماد `trustedCaPemBytes` في `createPinnedHttpClient()`).
+  - **بنود مرتبطة بـ `p1` / خادم الإنتاج (مؤجّلة لحين تجهيز VPS):**
+    4. تنفيذ `ALTER USER` لكلمة مرور PostgreSQL الفعلية.
+    5. ضبط مفاتيح الإنتاج المستقلة في OpenBao على خادم الإنتاج (مع `postgres:17` الفعلي وحفظ `unseal keys` خارج الخادم).
+    6. إيقاف `ALLOW_LEGACY_HMAC_KEYS` بعد ترحيل العملاء القدامى.
+- **نقاط مراجعة `ILicenseStatus` و`Fail-Closed` (`a6_1` / `RS2.*`) عند وصول تعديل أيوب:**
+  - التحقق في `restaurant-frontend/src/hooks/useLicenseGuard.ts` وعميل Tauri من حصر أي محاكاة أو تخطٍّ تطويري في وضع `dev/debug` فقط (`#[cfg(debug_assertions)]` في Rust) ومنعه كلياً في `release` أو `RUN_ENV=prod`، وعدم الوثوق بحقل `is_cloud` غير موقّع دون تحقق `RS2.*` (`ed25519-dalek`).
