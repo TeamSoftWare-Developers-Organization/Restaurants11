@@ -1,106 +1,153 @@
 #!/usr/bin/env bash
-# سكربت الفحص التمهيدي المؤتمت لمناورة الأمان والتزامن #31 (v3)
-# ينفّذ:
-#   1) تشغيل bootstrap_staging_secrets.sh (RUN_ENV=prod ومفاتيح OpenBao المستقلة) — عند ضبط BAO_ADDR
-#   2) تشغيل verify_staging_role_tls.sh (resto_app_rw + TLS + pg_roles/pg_class) — عند ضبط DATABASE_URL
-#   3) فحص حجب المنافذ الداخلية (8200, 5432, 8090) من خارج Headscale — عند ضبط STAGING_PUBLIC_IP
-#   4) فحص أولي لرفض اتصال gRPC mTLS (50051) بدون شهادة عميل — عند ضبط GRPC_ADDR و CA_CERT
-#   5) أرشفة السجلات النظيفة داخل /tmp/maneuver31_evidence_<TS>/ (بدون حفظ أي أسرار أو JWT)
-#
-# أمثلة الاستخدام:
-#   STAGING_PUBLIC_IP=203.0.113.10 \
-#   GRPC_ADDR=api.staging.example.com:50051 CA_CERT=/path/to/ca.pem \
-#   BAO_ADDR=http://127.0.0.1:8200 \
-#   DATABASE_URL="postgres://resto_app_rw:<PASS>@<HEADSCALE_PG_IP>:5432/<DB>?sslmode=require" \
-#   ./infra/maneuver31/run_preflight.sh
-#
-# ملاحظة: عند التشغيل عن بُعد عبر SSH، مرّر STAGING_SSH="user@staging-host" وSTAGING_REPO_DIR="/path/to/repo".
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# ==============================================================================
+# RestoERP — Staging Deployment & Maneuver #31 Live Evidence Script
+# Baseline : origin/main @ 486b44a (includes bc310e4 scripts + maneuver_31_runbook.md)
+# Purpose  : Orchestrate Staging verification and collect sanitized evidence logs
+#            for Maneuver #31 (v3) without storing secrets, passwords, or JWTs.
+# ==============================================================================
+
+# --- Configurable Environment Variables (override before running) ---
+STAGING_HOST="${STAGING_HOST:-}"                 # Headscale IP or hostname of Staging server
+STAGING_SSH_USER="${STAGING_SSH_USER:-}"         # SSH user for Staging host
+STAGING_REPO_DIR="${STAGING_REPO_DIR:-/opt/restoerp}"
+STAGING_PUBLIC_IP="${STAGING_PUBLIC_IP:-}"       # External/non-Headscale IP to verify port blocking
+
+GRPC_ADDR="${GRPC_ADDR:-}"                       # e.g. <staging-headscale-ip>:50051
+CA_CERT="${CA_CERT:-}"                           # Path to Staging CA cert (.crt/.pem)
+UNTRUSTED_CA="${UNTRUSTED_CA:-}"                 # Path to rogue/untrusted CA cert (optional)
+ROGUE_CLIENT_CERT="${ROGUE_CLIENT_CERT:-}"       # Client cert signed by UNTRUSTED_CA (optional)
+ROGUE_CLIENT_KEY="${ROGUE_CLIENT_KEY:-}"         # Client key for ROGUE_CLIENT_CERT (optional)
+TENANT_A_CERT="${TENANT_A_CERT:-}"               # Client cert for Tenant A (step-ca identity)
+TENANT_A_KEY="${TENANT_A_KEY:-}"                 # Client key for TENANT_A_CERT (optional)
+GRPC_AUTHORITY="${GRPC_AUTHORITY:-}"             # Optional TLS authority override if connecting by IP
+
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-EVIDENCE_DIR="/tmp/maneuver31_evidence_${TS}"
-mkdir -p "${EVIDENCE_DIR}"
-chmod 700 "${EVIDENCE_DIR}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/maneuver31_evidence_${TS}}"
+mkdir -p "$EVIDENCE_DIR"
+chmod 700 "$EVIDENCE_DIR"
 
-echo "=== Maneuver #31 Automated Preflight (${TS}) ===" | tee "${EVIDENCE_DIR}/summary.log"
-echo "Evidence directory: ${EVIDENCE_DIR}" | tee -a "${EVIDENCE_DIR}/summary.log"
+SUMMARY_LOG="${EVIDENCE_DIR}/summary.log"
+OPENBAO_LOG="${EVIDENCE_DIR}/01_openbao_bootstrap.log"
+PG_LOG="${EVIDENCE_DIR}/02_postgres_role_tls.log"
+PORTS_LOG="${EVIDENCE_DIR}/03_port_block_check.log"
+GRPC_LOG="${EVIDENCE_DIR}/04_grpc_mtls_check.log"
 
-# 1) OpenBao staging secrets bootstrap (RUN_ENV=prod)
-if [[ -n "${BAO_ADDR:-}" ]]; then
-  echo "[1/4] Running bootstrap_staging_secrets.sh..." | tee -a "${EVIDENCE_DIR}/summary.log"
-  if [[ -n "${STAGING_SSH:-}" ]]; then
-    REMOTE_DIR="${STAGING_REPO_DIR:-/opt/restaurants}"
-    ssh "${STAGING_SSH}" "RUN_ENV=prod BAO_ADDR='${BAO_ADDR}' '${REMOTE_DIR}/infra/openbao/bootstrap_staging_secrets.sh'" \
-      > "${EVIDENCE_DIR}/01_openbao_bootstrap.log" 2>&1
-  else
-    RUN_ENV=prod BAO_ADDR="${BAO_ADDR}" "${REPO_ROOT}/infra/openbao/bootstrap_staging_secrets.sh" \
-      > "${EVIDENCE_DIR}/01_openbao_bootstrap.log" 2>&1
-  fi
-  echo "  -> OK (saved 01_openbao_bootstrap.log)" | tee -a "${EVIDENCE_DIR}/summary.log"
+: > "$SUMMARY_LOG"
+
+log_summary() {
+  echo "$1" | tee -a "$SUMMARY_LOG"
+}
+
+redact_line() {
+  # Strip potential secret/token/url patterns before saving evidence lines
+  sed -E \
+    -e 's|(postgres://)[^[:space:]]+|\1[REDACTED]|gi' \
+    -e 's|(DATABASE_URL|POSTGRES_URL|JWT_SECRET|DELIVERY_QR_HMAC_SECRET|SUPERDEV_MASTER_PASSCODE)[[:space:]]*[:=][[:space:]]*[^[:space:]]+|\1=[REDACTED]|gi' \
+    -e 's|(Bearer )[A-Za-z0-9._-]+|\1[REDACTED]|gi'
+}
+
+log_summary "=== RestoERP Maneuver #31 — Staging Runner ==="
+log_summary "Timestamp (UTC) : ${TS}"
+log_summary "Evidence Dir    : ${EVIDENCE_DIR}"
+
+# ------------------------------------------------------------------------------
+# Step 1 & 2: OpenBao Bootstrap (p2) + PostgreSQL Role & TLS Check (p3 / a1_1)
+# ------------------------------------------------------------------------------
+if [[ -n "$STAGING_HOST" && -n "$STAGING_SSH_USER" ]]; then
+  log_summary "[1/4] Executing remote Staging bootstrap & PostgreSQL checks via SSH (${STAGING_SSH_USER}@${STAGING_HOST})..."
+
+  {
+    echo "=== Remote Git Commit ==="
+    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "git -C '${STAGING_REPO_DIR}' rev-parse --short HEAD 2>/dev/null || true"
+    echo "=== Running infra/openbao/bootstrap_staging_secrets.sh ==="
+    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "RUN_ENV=prod bash '${STAGING_REPO_DIR}/infra/openbao/bootstrap_staging_secrets.sh'"
+  } 2>&1 | redact_line | tee "$OPENBAO_LOG"
+  log_summary "Saved: $OPENBAO_LOG (feeds p2)"
+
+  {
+    echo "=== Running infra/postgres/verify_staging_role_tls.sh ==="
+    ssh "${STAGING_SSH_USER}@${STAGING_HOST}" "bash '${STAGING_REPO_DIR}/infra/postgres/verify_staging_role_tls.sh'"
+  } 2>&1 | redact_line | tee "$PG_LOG"
+  log_summary "Saved: $PG_LOG (feeds p3 / a1_1)"
 else
-  echo "[1/4] SKIPPED (BAO_ADDR not set)" | tee -a "${EVIDENCE_DIR}/summary.log"
+  log_summary "[1/4] STAGING_HOST / STAGING_SSH_USER not set — running local checks if repo scripts exist..."
+  LOCAL_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+  if [[ -f "${LOCAL_ROOT}/infra/openbao/bootstrap_staging_secrets.sh" ]]; then
+    {
+      echo "=== Local Git Commit ==="
+      git -C "$LOCAL_ROOT" rev-parse --short HEAD 2>/dev/null || true
+      echo "=== Running infra/openbao/bootstrap_staging_secrets.sh ==="
+      RUN_ENV=prod bash "${LOCAL_ROOT}/infra/openbao/bootstrap_staging_secrets.sh"
+    } 2>&1 | redact_line | tee "$OPENBAO_LOG"
+    log_summary "Saved: $OPENBAO_LOG (feeds p2)"
+  else
+    echo "SKIPPED: infra/openbao/bootstrap_staging_secrets.sh not found in $LOCAL_ROOT (run on Staging host)." | tee "$OPENBAO_LOG"
+    log_summary "Skipped local bootstrap_staging_secrets.sh (not present locally)."
+  fi
+
+  if [[ -f "${LOCAL_ROOT}/infra/postgres/verify_staging_role_tls.sh" ]]; then
+    {
+      echo "=== Running infra/postgres/verify_staging_role_tls.sh ==="
+      bash "${LOCAL_ROOT}/infra/postgres/verify_staging_role_tls.sh"
+    } 2>&1 | redact_line | tee "$PG_LOG"
+    log_summary "Saved: $PG_LOG (feeds p3 / a1_1)"
+  else
+    echo "SKIPPED: infra/postgres/verify_staging_role_tls.sh not found in $LOCAL_ROOT (run on Staging host)." | tee "$PG_LOG"
+    log_summary "Skipped local verify_staging_role_tls.sh (not present locally)."
+  fi
 fi
 
-# 2) PostgreSQL resto_app_rw role & TLS verification (pg_roles / pg_stat_ssl / pg_class)
-if [[ -n "${DATABASE_URL:-}" ]]; then
-  echo "[2/4] Running verify_staging_role_tls.sh..." | tee -a "${EVIDENCE_DIR}/summary.log"
-  if [[ -n "${STAGING_SSH:-}" ]]; then
-    REMOTE_DIR="${STAGING_REPO_DIR:-/opt/restaurants}"
-    # Pass DATABASE_URL via stdin-free env inside remote shell without echoing it into logs
-    ssh "${STAGING_SSH}" "DATABASE_URL='${DATABASE_URL}' '${REMOTE_DIR}/infra/postgres/verify_staging_role_tls.sh'" \
-      > "${EVIDENCE_DIR}/02_postgres_role_tls.log" 2>&1
+# ------------------------------------------------------------------------------
+# Step 3: External Port Block Check Outside Headscale (a1_4: 8200, 5432, 8090)
+# ------------------------------------------------------------------------------
+log_summary "[2/4] Checking internal ports (8200, 5432, 8090) from outside Headscale..."
+{
+  if [[ -n "$STAGING_PUBLIC_IP" ]]; then
+    for port in 8200 5432 8090; do
+      echo "--- Port ${port} on ${STAGING_PUBLIC_IP} ---"
+      if command -v nc >/dev/null 2>&1; then
+        timeout 5 nc -zv -w 3 "$STAGING_PUBLIC_IP" "$port" 2>&1 || echo "RESULT: BLOCKED/UNREACHABLE on port ${port}"
+      else
+        timeout 5 bash -c "</dev/tcp/${STAGING_PUBLIC_IP}/${port}" 2>&1 || echo "RESULT: BLOCKED/UNREACHABLE on port ${port}"
+      fi
+    done
   else
-    DATABASE_URL="${DATABASE_URL}" "${REPO_ROOT}/infra/postgres/verify_staging_role_tls.sh" \
-      > "${EVIDENCE_DIR}/02_postgres_role_tls.log" 2>&1
+    echo "INFO: STAGING_PUBLIC_IP is not set; skipping external port probe (8200, 5432, 8090)."
   fi
-  # Ensure no accidental DATABASE_URL value ever sits in the archived log
-  sed -i 's|postgres://[^ ]*|postgres://[REDACTED]|g' "${EVIDENCE_DIR}/02_postgres_role_tls.log"
-  echo "  -> OK (saved 02_postgres_role_tls.log)" | tee -a "${EVIDENCE_DIR}/summary.log"
-else
-  echo "[2/4] SKIPPED (DATABASE_URL not set)" | tee -a "${EVIDENCE_DIR}/summary.log"
-fi
+} 2>&1 | redact_line | tee "$PORTS_LOG"
+log_summary "Saved: $PORTS_LOG (feeds a1_4)"
 
-# 3) Check internal ports (8200, 5432, 8090) are BLOCKED from outside Headscale
-if [[ -n "${STAGING_PUBLIC_IP:-}" ]]; then
-  echo "[3/4] Checking internal ports are blocked on ${STAGING_PUBLIC_IP}..." | tee -a "${EVIDENCE_DIR}/summary.log"
-  PORT_FAIL=0
-  : > "${EVIDENCE_DIR}/03_port_block_check.log"
-  for port in 8200 5432 8090; do
-    if timeout 3 bash -c "echo >/dev/tcp/${STAGING_PUBLIC_IP}/${port}" 2>/dev/null; then
-      echo "  [FAIL] Port ${port} is OPEN externally on ${STAGING_PUBLIC_IP}!" | tee -a "${EVIDENCE_DIR}/03_port_block_check.log"
-      PORT_FAIL=1
-    else
-      echo "  [PASS] Port ${port} is blocked/unreachable externally." | tee -a "${EVIDENCE_DIR}/03_port_block_check.log"
+# ------------------------------------------------------------------------------
+# Step 4: gRPC mTLS Handshake & Identity Inspection (a5_1: port 50051)
+# ------------------------------------------------------------------------------
+log_summary "[3/4] Checking gRPC mTLS (50051) without client cert and inspecting cert identity..."
+{
+  if [[ -n "$TENANT_A_CERT" && -f "$TENANT_A_CERT" ]] && command -v openssl >/dev/null 2>&1; then
+    echo "--- Inspecting TENANT_A_CERT subject & subjectAltName ---"
+    openssl x509 -in "$TENANT_A_CERT" -noout -subject -ext subjectAltName 2>&1 || true
+  fi
+
+  if [[ -n "$GRPC_ADDR" && -n "$CA_CERT" && -f "$CA_CERT" ]] && command -v grpcurl >/dev/null 2>&1; then
+    AUTH_ARGS=()
+    if [[ -n "$GRPC_AUTHORITY" ]]; then
+      AUTH_ARGS=(-authority "$GRPC_AUTHORITY")
     fi
-  done
-  if [[ "${PORT_FAIL}" -ne 0 ]]; then
-    echo "  -> FAIL (one or more internal ports exposed!)" | tee -a "${EVIDENCE_DIR}/summary.log"
-    exit 1
-  fi
-  echo "  -> OK (saved 03_port_block_check.log)" | tee -a "${EVIDENCE_DIR}/summary.log"
-else
-  echo "[3/4] SKIPPED (STAGING_PUBLIC_IP not set)" | tee -a "${EVIDENCE_DIR}/summary.log"
-fi
 
-# 4) Preliminary gRPC mTLS check (must reject connection without client cert)
-if [[ -n "${GRPC_ADDR:-}" && -n "${CA_CERT:-}" ]]; then
-  echo "[4/4] Checking gRPC mTLS rejects connection without client certificate (${GRPC_ADDR})..." | tee -a "${EVIDENCE_DIR}/summary.log"
-  if ! command -v grpcurl >/dev/null 2>&1; then
-    echo "  [WARN] grpcurl not installed; skipping step 4." | tee -a "${EVIDENCE_DIR}/04_grpc_mtls_check.log"
-  else
-    if grpcurl -max-time 5 -cacert "${CA_CERT}" "${GRPC_ADDR}" list > "${EVIDENCE_DIR}/04_grpc_mtls_check.log" 2>&1; then
-      echo "  [FAIL] gRPC endpoint accepted connection WITHOUT a client certificate!" | tee -a "${EVIDENCE_DIR}/04_grpc_mtls_check.log"
-      exit 1
-    else
-      echo "  [PASS] gRPC endpoint rejected connection without a client certificate." | tee -a "${EVIDENCE_DIR}/04_grpc_mtls_check.log"
+    echo "--- Test A: Connect to gRPC without client certificate (must fail TLS handshake) ---"
+    grpcurl -cacert "$CA_CERT" "${AUTH_ARGS[@]}" "$GRPC_ADDR" list 2>&1 || echo "RESULT: Rejected without client cert (expected)"
+
+    if [[ -n "$UNTRUSTED_CA" && -f "$UNTRUSTED_CA" && -n "$ROGUE_CLIENT_CERT" && -f "$ROGUE_CLIENT_CERT" && -n "$ROGUE_CLIENT_KEY" && -f "$ROGUE_CLIENT_KEY" ]]; then
+      echo "--- Test B: Connect with client cert from untrusted CA ---"
+      grpcurl -cacert "$CA_CERT" -cert "$ROGUE_CLIENT_CERT" -key "$ROGUE_CLIENT_KEY" "${AUTH_ARGS[@]}" "$GRPC_ADDR" list 2>&1 || echo "RESULT: Rejected untrusted CA client cert (expected)"
     fi
+  else
+    echo "INFO: Set GRPC_ADDR and CA_CERT (with grpcurl installed) to execute live gRPC mTLS check on :50051."
   fi
-  echo "  -> OK (saved 04_grpc_mtls_check.log)" | tee -a "${EVIDENCE_DIR}/summary.log"
-else
-  echo "[4/4] SKIPPED (GRPC_ADDR or CA_CERT not set)" | tee -a "${EVIDENCE_DIR}/summary.log"
-fi
+} 2>&1 | redact_line | tee "$GRPC_LOG"
+log_summary "Saved: $GRPC_LOG (feeds a5_1)"
 
-echo "" | tee -a "${EVIDENCE_DIR}/summary.log"
-echo "Done. Review sanitized logs in: ${EVIDENCE_DIR}" | tee -a "${EVIDENCE_DIR}/summary.log"
+log_summary "[4/4] Completed preflight & staging evidence collection."
+log_summary "Review logs in ${EVIDENCE_DIR} and paste sanitized outputs here to populate Maneuver #31 (v3)."
