@@ -1,7 +1,7 @@
 # محضر المناورة #31 (v3) — Restaurants11
 
 - **خط أساس التشغيل المحلي:** `origin/main @ 4447617` (`2027-01-02`)
-- **آخر تحديث للمستودع قبل هذه المسودة:** `origin/main @ 9b18e9d` (حفظ المحضر `124da86` ← تقرير `Gitleaks` الأولي `75e5e61` ← حذف سكربت التشخيص وإضافة `.gitleaks.toml` في `8af8277` ← تنقيح المحضر في `9b18e9d`)
+- **آخر تحديث للمستودع قبل هذه المسودة:** `origin/main @ 8edf690` (حفظ المحضر `124da86` ← تقرير `Gitleaks` الأولي `75e5e61` ← حذف سكربت التشخيص وإضافة `.gitleaks.toml` في `8af8277` ← تنقيح المحضر في `9b18e9d` ← اجتياز مسارات CI الثلاثة وتفعيل `Release Resto Mobile APK (Signed)` على `8edf690`)
 - **مجلد الأدلة المنقّحة:** `/tmp/maneuver31_evidence_20270102T121941Z/` (`20270102T121941Z`)
 - **بيئة التشغيل:** بيئة محلية معزولة على **Fedora Linux 45** عبر `podman` مربوطة على `127.0.0.1` فقط (`restoerp-openbao:8200`، `restoerp-postgres:5434`، `restoerp-redis:6379`، `restoerp-rabbitmq:5672`)، دون المساس بـ PostgreSQL المحلي (`5432`) أو حاويات `skystore-*` أو استخدام VPS.
 
@@ -22,12 +22,22 @@
 | **المحور 7 / `a7_1`** (`/graphql`) | ⏳ **معلّق (بانتظار المخرجات)** | جزء حماية `superdev` مُختبَر محلياً؛ يتبقى الفحص الحي على `/graphql` لتعطيل Introspection (`__schema`)، وحدود `depth(6)` و`complexity(100)`، وصلاحيات `RBAC`/`IDOR` (رفض `DRIVER` و`CASHIER` ومحاولة قراءة سجل `Tenant B`). |
 | **المحور 7 / `a7_2`** (`resto-services` و`R2/OTS`) | ⏳ **معلّق (بانتظار المخرجات)** | يتبقى فحص مصادقة المسارات الفعلية في `InternalAnalyticsController.java` (`/internal/analytics/zakat`، `/internal/analytics/bcg-matrix`، `/internal/ai/executive-brief`) وأي مسار `/internal/batch/**` إن وُجد (بلا JWT ← `401`، `CASHIER` ← `403`، `MANAGER` على `/internal/batch/**` ← `403`)، وتشغيل `dailyMerkleAnchorJob` ومطابقة `Merkle Root` مع Rust ورفع `.ots` إلى `R2` (`PENDING` ثم `ANCHORED` بعد `upgrade`). |
 | **المحور 7 / `a7_3`** (`ExecutiveBriefService`) | ⏳ **معلّق (بانتظار المخرجات)** | يتبقى التحقق الحي على `/internal/ai/executive-brief` من سلوك **Fail-Closed** عند تفعيل `openai`/`gemini` بلا مفتاح `API`، ومن خلوّ الطلب الصادر (`prompt`) من `PII`. |
-| **المحور 7 / `a7_4`** (`Flutter` / `driver_app` و`APK`) | 🟡 **جزئي (اختبارات محلية فقط)** | اجتياز فحوصات `driver_app` المحلية: `flutter analyze` (`No issues found!`) و`flutter test` (`4/4 passed`) مع تفضيل فتح الخريطة عبر `geo:` برمجياً؛ يتبقى بناء وتوقيع APK عبر `resto-mobile/scripts/build_release.sh` والتجربة على هاتف Android فعلي (`SSL Pinning` و`FLAG_SECURE` و`freeRASP`). |
+| **المحور 7 / `a7_4`** (`Flutter` / `driver_app` و`staff_app` و`APK`) | 🟡 **جزئي (محلي + CI أخضر)** | اجتياز فحوصات `driver_app` المحلية (`flutter analyze`: `No issues found!` و`flutter test`: `4/4 passed` مع تفضيل `geo:` برمجياً)، واجتياز **`Build & Test Resto Mobile (Flutter)`** على **`origin/main @ 8edf690`** في **`7m 35s`** (`driver_app`: `5m 29s`، و`staff_app`: `1m 25s` مع **`R8`** و**`--obfuscate`** و**`freerasp 9.2.1`**)، وتفعيل **`.github/workflows/release-resto-mobile-apk.yml`** (`Release Resto Mobile APK (Signed)`) بحالة `active`. تدقيق `gh` على المستودع: الأسرار **`0/6`** (`no secrets found`)، المتغيّرات **`0/2`** (`[]`)، وغياب بيئة محمية حالياً (`Environments: []` مع بقاء `# environment: mobile-release` معلّقاً، أي القراءة من Repository Secrets/Variables مباشرةً)؛ يتبقى إضافة العناصر الثمانية وتشغيله يدوياً (دون `android-sdk` محلي) والتجربة على هاتف Android فعلي (`SSL Pinning` و`FLAG_SECURE` و`freeRASP`). |
 
 ---
 
 ## سجل الملاحظات وما تبقّى (`g4` و`g5`)
 
+- **حالة مسارات CI على `origin/main @ 8edf690`:**
+  - ✅ **`Build & Test Resto Cloud (Rust + Live PostgreSQL RLS)`** — ناجح.
+  - ✅ **`Build & Test Resto Services (JVM)`** — ناجح.
+  - ✅ **`Build & Test Resto Mobile (Flutter)`** — ناجح في **`7m 35s`** (`driver_app`: **`5m 29s`**، و`staff_app`: **`1m 25s`** مع **`R8`** و**`--obfuscate`** و**`freerasp 9.2.1`**).
+  - 🟡 **`Release Resto Mobile APK (Signed)` (`.github/workflows/release-resto-mobile-apk.yml`)** — بحالة **`active`** وجاهز للتشغيل اليدوي عبر **GitHub Actions فقط** (دون الحاجة إلى تثبيت `android-sdk` محلياً).
+  - **نتيجة تدقيق `gh` على `TeamSoftWare-Developers-Organization/Restaurants11` (أسماء فقط، دون أي قيم سرّية):**
+    - **`environment:`** سطر **`# environment: mobile-release`** معلّق حالياً، ولا توجد بيئات محمية مضافة بعد (**`Environments: []`**) ← يقرأ الـ workflow حالياً من **Repository Secrets / Variables** مباشرةً.
+    - **`inputs.*`:** `inputs.app` (`driver_app` | `staff_app`)، و`inputs.rasp_allow_sideload` (`false` افتراضياً | `true`).
+    - **الأسرار (`secrets.*`) — `0/6` (`no secrets found`):** `ANDROID_KEYSTORE_BASE64`، `ANDROID_KEYSTORE_PASSWORD`، `ANDROID_KEY_ALIAS`، `ANDROID_KEY_PASSWORD`، `RASP_SIGNING_CERT_HASHES`، و`SSL_PINS_SHA256`.
+    - **المتغيّرات (`vars.*`) — `0/2` (`[]`):** `API_BASE_URL` (يبدأ بـ `https://`)، و`SSL_PIN_ALLOWED_HOST`.
 - **ملاحظة مُغلقة (`4447617`):** رفض `sqlx` الاتصال بـ PostgreSQL مع `sslmode=require` بسبب غياب ميزة TLS؛ تم الإصلاح بتفعيل **`tls-rustls-ring-webpki`** في `resto-cloud/crates/resto-server/Cargo.toml` وإثبات نجاح الاختبارين الحيين على `restoerp-postgres`.
 - **تنظيف البيئة المحلية (`g5`):** تم حذف `/tmp/mtls_staging_test`، وإيقاف وحذف حاويات `restoerp-openbao` و`restoerp-postgres` و`restoerp-redis` و`restoerp-rabbitmq`، وحذف `/tmp/restoerp-staging-local/`، مع الإبقاء على `/tmp/maneuver31_evidence_20270102T121941Z/` كمرجع أدلة منقّح.
 - **ملاحظة نسخة PostgreSQL:** استُخدمت صورة `postgres:16-alpine` المحلية مؤقتاً لانقطاع تنزيل `postgres:17-alpine`؛ بينما مسار GitHub Actions (`build-resto-cloud.yml`) اجتاز الهجرات `0001..0008` حياً على `postgres:17`.
@@ -37,7 +47,7 @@
   - فحص `/graphql` الحي لتعطيل Introspection (`__schema`)، وحدود `depth(6)`/`complexity(100)`، وصلاحيات `RBAC`/`IDOR` (`a7_1`).
   - فحص مصادقة `/internal/**` في `resto-services` عبر مسارات `InternalAnalyticsController.java` (`/internal/analytics/zakat`، `/internal/analytics/bcg-matrix`، `/internal/ai/executive-brief`) والتحقق من أي مسار `/internal/batch/**` أو تشغيل المهمة المجدوَلة `dailyMerkleAnchorJob` ومطابقة `Merkle Root` ورفع `.ots` إلى `R2` (`a7_2`).
   - فحص سلوك **Fail-Closed** وخلوّ `prompt` من `PII` في `ExecutiveBriefService` عبر `/internal/ai/executive-brief` (`a7_3`).
-  - بناء وتوقيع APK عبر `resto-mobile/scripts/build_release.sh` والتجربة على هاتف Android فعلي (`a7_4`) — مع استخراج `SSL_PINS_SHA256` من `SHA-256(cert.der)` (بصمتان على الأقل في `APP_ENV=prod`، أو اعتماد `trustedCaPemBytes` في `createPinnedHttpClient()` عند التخطيط لتجديد الشهادات الطرفية دون إعادة بناء)، وإعادة البناء بـ `RASP_ALLOW_SIDELOAD=false` لنسخة الإطلاق النهائي.
+  - إضافة العناصر الثمانية الناقصة في GitHub (`0/6` أسرار و`0/2` متغيّرات على مستوى المستودع، أو إنشاء بيئة محمية `mobile-release` وإزالة التعليق عن `environment: mobile-release` في **`.github/workflows/release-resto-mobile-apk.yml`**) — مع استخراج بصمتَي **`SSL_PINS_SHA256`** من `SHA-256(cert.der)` (بصمتان على الأقل في `APP_ENV=prod`، أو اعتماد `trustedCaPemBytes` في `createPinnedHttpClient()` عند التخطيط لتجديد الشهادات الطرفية دون إعادة بناء) — ثم تشغيل **`Release Resto Mobile APK (Signed)`** عبر **GitHub Actions فقط** (باستدعاء `resto-mobile/scripts/build_release.sh` دون `android-sdk` محلي) بقيمة `RASP_ALLOW_SIDELOAD=true` مؤقتاً لتجربة `SSL Pinning` و`FLAG_SECURE` و`freeRASP` على هاتف Android فعلي (`a7_4`)، وإعادة تشغيل الـ workflow بقيمة `RASP_ALLOW_SIDELOAD=false` لنسخة الإطلاق النهائي.
 - **فحص Gitleaks (عبر `podman` بوضع `--redact`):**
   - **قبل الحذف (`origin/main @ 124da86` / `75e5e61`):**
     - فحص الشجرة الحالية (`dir`, `4.67 MB`): `3` تنبيهات (`exit code 2`) — صفر تسريبات إنتاجية:
