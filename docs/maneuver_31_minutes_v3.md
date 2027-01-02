@@ -1,0 +1,38 @@
+# محضر المناورة #31 (v3) — Restaurants11
+
+- **خط الأساس:** `origin/main @ 4447617` (`2027-01-02`)
+- **مجلد الأدلة المنقّحة:** `/tmp/maneuver31_evidence_20270102T121941Z/` (`20270102T121941Z`)
+- **بيئة التشغيل:** بيئة محلية معزولة على **Fedora Linux 45** عبر `podman` مربوطة على `127.0.0.1` فقط (`restoerp-openbao:8200`، `restoerp-postgres:5434`، `restoerp-redis:6379`، `restoerp-rabbitmq:5672`)، دون المساس بـ PostgreSQL المحلي (`5432`) أو حاويات `skystore-*` أو استخدام VPS.
+
+---
+
+## ملخص نتائج المحاور (1 إلى 6) وحالة الفحوصات
+
+| المحور / البند | الحالة | الخلاصة والدليل |
+| :--- | :--- | :--- |
+| **`p1`** (البنية المحلية) | 🟡 **جزئي (محلي)** | تشغيل الحاويات الأربع على `127.0.0.1` (`restoerp-openbao:8200`، `restoerp-postgres:5434`، `restoerp-redis:6379` `PONG`، `restoerp-rabbitmq:5672` `ok`)؛ يتبقى عند النشر الخارجي/VPS ربط `step-ca` و`NGinx TLS Passthrough` و`R2`. |
+| **`p2`** (OpenBao) | ✅ **ناجح** | `01_openbao_bootstrap.log`: OpenBao `2.1.0` (`raft`، `Sealed: false`، `RUN_ENV=prod`)، مفتاحا `ed25519` (`restoerp-license`، `restoerp-audit`)، `approle` + سياسة `resto-backend`، ومسار `secret/restoerp/runtime` (`v1`). |
+| **`p3` / `a1_1` / `a1_2`** (PostgreSQL وRLS) | ✅ **ناجح** | `02_postgres_role_tls.log`: دور `resto_app_rw` (`rolsuper=f`، `rolbypassrls=f`، `rolcreatedb=f`، `rolcreaterole=f`)، اتصال `TLSv1.3` (`TLS_AES_256_GCM_SHA384`)، و**`16/16`** جدولاً يحوي `tenant_id` مفعّل عليه `ENABLE` + `FORCE RLS`. ونجاح `live_postgres_rls_and_security_migrations_0001_to_0008` (`0.40s` — شاملاً رفض `UPDATE`/`DELETE`/`TRUNCATE` على `driver_settlements`) و`db::tests::rls_enforces_fail_closed_and_tenant_isolation` (`0.13s`) مع **`sslmode=require`** بعد الالتزام `4447617`. |
+| **`a1_3`** (تدوير التدقيق) | ✅ **ناجح** | تدوير `transit/keys/restoerp-audit` من `v1` إلى `v2` (`min_decryption_version: 1`، `key_versions: ["1", "2"]`) ونجاح `ledger::tests::verify_entries_supports_multi_key_version_and_detects_breaks` (`0.06s`). |
+| **`a1_4`** (عزل المنافذ) | 🟡 **محلي (`127.0.0.1`)** | `03_port_block_check.log`: الربط المحلي على `127.0.0.1` فقط؛ فحص الحجب الخارجي للمنافذ `8200`/`5432`/`8090` عبر `STAGING_PUBLIC_IP` يُوثَّق عند النشر على VPS/LAN. |
+| **المحاور 2–4** (التوصيل، QR، الولاء، العهدة) | ✅ **ناجح (اختبارات)** | نجاح اختبارات `delivery` (بما فيها `five_concurrent_drivers_only_one_acquires_lock` و`commission_and_custody_modes_are_exact`)، `delivery_qr`، و`loyalty` ضمن `resto-core` (`18/18`) و`resto-server` (`19 passed; 0 failed`). |
+| **المحور 5 / `a5_1`** (gRPC mTLS والسلاسل) | ✅ **ناجح (شهادات + اختبارات)** | التحقق من `tenant_a.crt` (`SAN URI` + `SAN DNS` + `Subject CN`) ورفض `rogue_client.crt` (`error 20: unable to get local issuer certificate`)، ونجاح `6/6` اختبارات `grpc`/`cert_identity` وسلاسل/متجهات التزامن (`ledger_vector_test`, `deterministic_fuzz_test`)؛ يتبقى فحص `grpcurl` الحي ضد `:50051` عند تشغيل الخادم الكامل على Staging النهائي/VPS. |
+| **المحور 6** (التراخيص والاشتراكات) | ✅ **ناجح (اختبارات)** | نجاح `rs2_verification_accepts_valid_and_rejects_tampered`، `subscription` (`3/3`)، `suspended_write_guard_blocks_mutations_and_rbac_protects_superdev_subs`، و`graphql_superdev_issue_license_produces_verifiable_rs2_token`. |
+
+---
+
+## سجل الملاحظات وما تبقّى (`g4` و`g5`)
+
+- **ملاحظة مُغلقة (`4447617`):** رفض `sqlx` الاتصال بـ PostgreSQL مع `sslmode=require` بسبب غياب ميزة TLS؛ تم الإصلاح بتفعيل **`tls-rustls-ring-webpki`** في `resto-cloud/crates/resto-server/Cargo.toml` وإثبات نجاح الاختبارين الحيين على `restoerp-postgres`.
+- **تنظيف البيئة المحلية (`g5`):** تم حذف `/tmp/mtls_staging_test`، وإيقاف وحذف حاويات `restoerp-openbao` و`restoerp-postgres` و`restoerp-redis` و`restoerp-rabbitmq`، وحذف `/tmp/restoerp-staging-local/`، مع الإبقاء على `/tmp/maneuver31_evidence_20270102T121941Z/` كمرجع أدلة منقّح.
+- **ملاحظة نسخة PostgreSQL:** استُخدمت صورة `postgres:16-alpine` المحلية مؤقتاً لانقطاع تنزيل `postgres:17-alpine`؛ بينما مسار GitHub Actions (`build-resto-cloud.yml`) اجتاز الهجرات `0001..0008` حياً على `postgres:17`.
+- **خطوات الميدان المتبقية:**
+  - فحص الحجب الخارجي للمنافذ `8200`/`5432`/`8090` عبر `STAGING_PUBLIC_IP` (`a1_4`).
+  - فحص `grpcurl` الحي ضد `:50051` (`a5_1`).
+  - توقيع APK عبر `key.properties` والتجربة على هاتف Android فعلي (`a7_4`).
+- **بنود ما قبل الإنتاج (`g4`):**
+  1. تدوير مفتاح API الذي ظهر سابقاً في المحادثة فوراً من لوحة تحكم المزوّد.
+  2. تنفيذ `ALTER USER` لكلمة مرور PostgreSQL الفعلية.
+  3. ضبط مفاتيح الإنتاج المستقلة في OpenBao على خادم الإنتاج (مع `postgres:17` الفعلي وحفظ `unseal keys` خارج الخادم).
+  4. إيقاف `ALLOW_LEGACY_HMAC_KEYS` بعد ترحيل العملاء القدامى.
+  5. إجراء فحص `Gitleaks` وتنظيف تاريخ Git عند الحاجة.
