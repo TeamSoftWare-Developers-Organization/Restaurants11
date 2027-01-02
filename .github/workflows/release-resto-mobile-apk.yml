@@ -1,0 +1,141 @@
+name: Release Resto Mobile APK (Signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "التطبيق المراد بناؤه"
+        required: true
+        type: choice
+        default: driver_app
+        options:
+          - driver_app
+          - staff_app
+      rasp_allow_sideload:
+        description: "السماح بالتثبيت الجانبي (true لاختبار a7_4 مؤقتاً، false للإطلاق النهائي)"
+        required: true
+        type: choice
+        default: "false"
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+jobs:
+  build-signed-apk:
+    runs-on: ubuntu-latest
+    # يُفضّل ربط الأسرار بـ Environment محمية باسم mobile-release في إعدادات GitHub
+    # environment: mobile-release
+    timeout-minutes: 35
+
+    env:
+      TARGET_APP: ${{ inputs.app }}
+      OUT_DIR: ${{ runner.temp }}/resto-mobile-out
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required inputs and secrets
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          SSL_PIN_ALLOWED_HOST: ${{ vars.SSL_PIN_ALLOWED_HOST }}
+          SSL_PINS_SHA256: ${{ secrets.SSL_PINS_SHA256 }}
+          RASP_SIGNING_CERT_HASHES: ${{ secrets.RASP_SIGNING_CERT_HASHES }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in \
+            API_BASE_URL \
+            SSL_PIN_ALLOWED_HOST \
+            SSL_PINS_SHA256 \
+            RASP_SIGNING_CERT_HASHES \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("$var")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing required GitHub vars/secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+          if [[ "$API_BASE_URL" != https://* ]]; then
+            echo "API_BASE_URL must start with https://" >&2
+            exit 1
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Decode signing keystore into runner temp
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$OUT_DIR"
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+      - name: Build signed release APK via build_release.sh
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          SSL_PIN_ALLOWED_HOST: ${{ vars.SSL_PIN_ALLOWED_HOST }}
+          SSL_PINS_SHA256: ${{ secrets.SSL_PINS_SHA256 }}
+          RASP_SIGNING_CERT_HASHES: ${{ secrets.RASP_SIGNING_CERT_HASHES }}
+          RASP_ALLOW_SIDELOAD: ${{ inputs.rasp_allow_sideload }}
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x resto-mobile/scripts/build_release.sh
+          bash resto-mobile/scripts/build_release.sh "${TARGET_APP}"
+
+      - name: Verify APK output exists
+        run: |
+          set -euo pipefail
+          APK_DIR="resto-mobile/apps/${TARGET_APP}/build/app/outputs/flutter-apk"
+          ls -lh "${APK_DIR}"/*.apk
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: resto-${{ inputs.app }}-prod-sideload-${{ inputs.rasp_allow_sideload }}
+          path: resto-mobile/apps/${{ inputs.app }}/build/app/outputs/flutter-apk/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload obfuscation symbols and R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ inputs.app }}-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/resto-mobile-out/symbols/${{ inputs.app }}/**
+            resto-mobile/apps/${{ inputs.app }}/build/app/outputs/mapping/release/mapping.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Cleanup signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"

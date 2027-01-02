@@ -66,8 +66,23 @@ build_app() {
   )
 }
 
-build_app "driver_app" "com.techtwo.restosystem.driver"
-build_app "staff_app" "com.techtwo.restosystem.staff"
+TARGET_APP="${1:-all}"
+case "${TARGET_APP}" in
+  all)
+    build_app "driver_app" "com.techtwo.restosystem.driver"
+    build_app "staff_app" "com.techtwo.restosystem.staff"
+    ;;
+  driver_app)
+    build_app "driver_app" "com.techtwo.restosystem.driver"
+    ;;
+  staff_app)
+    build_app "staff_app" "com.techtwo.restosystem.staff"
+    ;;
+  *)
+    echo "ERROR: Invalid target app '${TARGET_APP}'. Expected: all | driver_app | staff_app" >&2
+    exit 1
+    ;;
+esac
 
 echo ""
 echo "Done. IMPORTANT: Archive ${OUT_DIR}/symbols/ OUTSIDE Git for crash symbolication."
