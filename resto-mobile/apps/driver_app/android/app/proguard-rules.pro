@@ -11,6 +11,8 @@
 -keep class androidx.security.crypto.** { *; }
 
 # freeRASP / Talsec
+-keep class com.aheaditec.freerasp.** { *; }
+-dontwarn com.aheaditec.freerasp.**
 -keep class com.aheaditec.talsec_security.** { *; }
 -dontwarn com.aheaditec.talsec_security.**
 
