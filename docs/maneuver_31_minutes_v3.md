@@ -1,6 +1,7 @@
 # محضر المناورة #31 (v3) — Restaurants11
 
-- **خط الأساس:** `origin/main @ 4447617` (`2027-01-02`)
+- **خط أساس التشغيل المحلي:** `origin/main @ 4447617` (`2027-01-02`)
+- **آخر تحديث للمستودع والمحضر:** `origin/main @ 8af8277` (حفظ المحضر `124da86` ← تقرير `Gitleaks` الأولي `75e5e61` ← حذف سكربت التشخيص وإضافة `.gitleaks.toml` في `8af8277`)
 - **مجلد الأدلة المنقّحة:** `/tmp/maneuver31_evidence_20270102T121941Z/` (`20270102T121941Z`)
 - **بيئة التشغيل:** بيئة محلية معزولة على **Fedora Linux 45** عبر `podman` مربوطة على `127.0.0.1` فقط (`restoerp-openbao:8200`، `restoerp-postgres:5434`، `restoerp-redis:6379`، `restoerp-rabbitmq:5672`)، دون المساس بـ PostgreSQL المحلي (`5432`) أو حاويات `skystore-*` أو استخدام VPS.
 
@@ -16,7 +17,7 @@
 | **`a1_3`** (تدوير التدقيق) | ✅ **ناجح** | تدوير `transit/keys/restoerp-audit` من `v1` إلى `v2` (`min_decryption_version: 1`، `key_versions: ["1", "2"]`) ونجاح `ledger::tests::verify_entries_supports_multi_key_version_and_detects_breaks` (`0.06s`). |
 | **`a1_4`** (عزل المنافذ) | 🟡 **محلي (`127.0.0.1`)** | `03_port_block_check.log`: الربط المحلي على `127.0.0.1` فقط؛ فحص الحجب الخارجي للمنافذ `8200`/`5432`/`8090` عبر `STAGING_PUBLIC_IP` يُوثَّق عند النشر على VPS/LAN. |
 | **المحاور 2–4** (التوصيل، QR، الولاء، العهدة) | ✅ **ناجح (اختبارات)** | نجاح اختبارات `delivery` (بما فيها `five_concurrent_drivers_only_one_acquires_lock` و`commission_and_custody_modes_are_exact`)، `delivery_qr`، و`loyalty` ضمن `resto-core` (`18/18`) و`resto-server` (`19 passed; 0 failed`). |
-| **المحور 5 / `a5_1`** (gRPC mTLS والسلاسل) | ✅ **ناجح (شهادات + اختبارات)** | التحقق من `tenant_a.crt` (`SAN URI` + `SAN DNS` + `Subject CN`) ورفض `rogue_client.crt` (`error 20: unable to get local issuer certificate`)، ونجاح `6/6` اختبارات `grpc`/`cert_identity` وسلاسل/متجهات التزامن (`ledger_vector_test`, `deterministic_fuzz_test`)؛ يتبقى فحص `grpcurl` الحي ضد `:50051` عند تشغيل الخادم الكامل على Staging النهائي/VPS. |
+| **المحور 5 / `a5_1`** (gRPC mTLS والسلاسل) | 🟡 **جزئي (شهادات + اختبارات)** | التحقق من `tenant_a.crt` (`SAN URI` + `SAN DNS` + `Subject CN`) ورفض `rogue_client.crt` (`error 20: unable to get local issuer certificate`)، ونجاح `6/6` اختبارات `grpc`/`cert_identity` وسلاسل/متجهات التزامن (`ledger_vector_test`, `deterministic_fuzz_test`)؛ يتبقى فحص `grpcurl` الحي ضد `:50051` عند تشغيل الخادم الكامل على Staging النهائي/VPS. |
 | **المحور 6** (التراخيص والاشتراكات) | ✅ **ناجح (اختبارات)** | نجاح `rs2_verification_accepts_valid_and_rejects_tampered`، `subscription` (`3/3`)، `suspended_write_guard_blocks_mutations_and_rbac_protects_superdev_subs`، و`graphql_superdev_issue_license_produces_verifiable_rs2_token`. |
 
 ---
@@ -28,17 +29,21 @@
 - **ملاحظة نسخة PostgreSQL:** استُخدمت صورة `postgres:16-alpine` المحلية مؤقتاً لانقطاع تنزيل `postgres:17-alpine`؛ بينما مسار GitHub Actions (`build-resto-cloud.yml`) اجتاز الهجرات `0001..0008` حياً على `postgres:17`.
 - **خطوات الميدان المتبقية:**
   - فحص الحجب الخارجي للمنافذ `8200`/`5432`/`8090` عبر `STAGING_PUBLIC_IP` (`a1_4`).
-  - فحص `grpcurl` الحي ضد `:50051` (`a5_1`).
-  - توقيع APK عبر `key.properties` والتجربة على هاتف Android فعلي (`a7_4`).
-- **فحص Gitleaks (`origin/main @ 124da86` — عبر `podman` بوضع `--redact`):**
-  - فحص الشجرة الحالية (`dir`, `4.67 MB`): `3` تنبيهات (`exit code 2`) — **صفر تسريبات إنتاجية حقيقية**:
-    1. `resto-cloud/crates/resto-server/src/ledger/mod.rs:307` — **إنذار كاذب (False Positive)** على استعلام SQL (`SELECT` لأعمدة سلسلة التدقيق).
-    2. `resto-services/.../ServicesUnitTest.java:20` — **قيمة اختبار وهمية (Test Fixture)** داخل اختبار JUnit.
-    3. `restaurantsApi/verify_token_manually.py:13` — **رمز JWT تطويري منتهي الصلاحية** في سكربت تشخيص قديم (`0706f4b`, `2026-09-16`) — **تم حذفه من `origin/main`** مع إضافة `.gitleaks.toml` محصور بالإنذارين الكاذبين فقط (`gitleaks dir` يعود الآن بـ **`exit code 0` / `no leaks found`**).
-  - فحص تاريخ Git (`193` التزاماً، `6.49 MB`): نفس التنبيهات الثلاثة فقط (لا توجد مفاتيح إنتاج أو ملفات `.env`/`.key`/`.pem` متتبَّعة).
+  - فحص `grpcurl` الحي ضد `:50051` (`a5_1` — مع تمرير `-proto` إذا كان Reflection معطّلاً).
+  - بناء وتوقيع APK عبر `resto-mobile/scripts/build_release.sh` والتجربة على هاتف Android فعلي (`a7_4`) — مع استخراج `SSL_PINS_SHA256` من `SHA-256(cert.der)` (بصمتان على الأقل في `APP_ENV=prod`، أو اعتماد `trustedCaPemBytes` في `createPinnedHttpClient()` عند التخطيط لتجديد الشهادات الطرفية دون إعادة بناء)، وإعادة البناء بـ `RASP_ALLOW_SIDELOAD=false` لنسخة الإطلاق النهائي.
+- **فحص Gitleaks (عبر `podman` بوضع `--redact`):**
+  - **قبل الحذف (`origin/main @ 124da86` / `75e5e61`):**
+    - فحص الشجرة الحالية (`dir`, `4.67 MB`): `3` تنبيهات (`exit code 2`) — صفر تسريبات إنتاجية:
+      1. `resto-cloud/crates/resto-server/src/ledger/mod.rs:307` — إنذار كاذب (استعلام SQL لأعمدة سلسلة التدقيق).
+      2. `resto-services/.../ServicesUnitTest.java:20` — قيمة اختبار وهمية داخل اختبار JUnit.
+      3. `restaurantsApi/verify_token_manually.py:13` — رمز JWT تطويري منتهي الصلاحية في سكربت تشخيص قديم (`0706f4b`, `2026-09-16`).
+    - فحص تاريخ Git (`193` التزاماً، `6.49 MB`): نفس التنبيهات الثلاثة فقط (لا توجد مفاتيح إنتاج أو ملفات `.env`/`.key`/`.pem` متتبَّعة).
+  - **بعد التنظيف (`origin/main @ 8af8277`):**
+    - تم حذف `restaurantsApi/verify_token_manually.py` من `origin/main` وإضافة `.gitleaks.toml` (`useDefault = true` مع استثناء محصور بالإنذارين الكاذبين فقط).
+    - فحص الشجرة الحالية (`dir`, `4,646,244 bytes` / `4.65 MB` في `949ms`): **`no leaks found` (`GITLEAKS_DIR_RC=0`)**.
 - **بنود ما قبل الإنتاج (`g4`):**
   1. تدوير مفتاح API الذي ظهر سابقاً في المحادثة فوراً من لوحة تحكم المزوّد.
   2. تنفيذ `ALTER USER` لكلمة مرور PostgreSQL الفعلية.
   3. ضبط مفاتيح الإنتاج المستقلة في OpenBao على خادم الإنتاج (مع `postgres:17` الفعلي وحفظ `unseal keys` خارج الخادم).
   4. إيقاف `ALLOW_LEGACY_HMAC_KEYS` بعد ترحيل العملاء القدامى.
-  5. *(مُنجز مبدئياً)* فحص `Gitleaks` أُنجز على `193` التزاماً بنتيجة **0 تسريبات إنتاجية** (يتبقى فقط حذف سكربت التشخيص القديم `restaurantsApi/verify_token_manually.py` وتنظيف التاريخ عند الحاجة).
+  5. *(مُنجز على `origin/main @ 8af8277`)* إتمام فحص `Gitleaks` وحذف `restaurantsApi/verify_token_manually.py` وإضافة `.gitleaks.toml` (`GITLEAKS_DIR_RC=0`)؛ يبقى فقط التأكد من تدوير `SECRET_KEY` القديم إذا كان قد استُخدم يوماً خارج التطوير المحلي (مع بقاء الالتزام `0706f4b` في تاريخ Git ما لم يُقرَّر تنظيف التاريخ).
