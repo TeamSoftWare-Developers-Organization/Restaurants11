@@ -5,6 +5,7 @@
 -keep class io.flutter.view.** { *; }
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
+-dontwarn com.google.android.play.core.**
 
 # flutter_secure_storage
 -keep class com.it_nomads.fluttersecurestorage.** { *; }
