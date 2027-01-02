@@ -1,0 +1,26 @@
+title = "RestoERP Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist verified non-secret SQL column list in ledger/mod.rs"
+condition = "AND"
+regexTarget = "line"
+paths = [
+    '''(^|/)resto-cloud/crates/resto-server/src/ledger/mod\.rs$''',
+]
+regexes = [
+    '''signing_key_version, signature_b64''',
+]
+
+[[allowlists]]
+description = "Allowlist synthetic JUnit test fixture in ServicesUnitTest.java"
+condition = "AND"
+regexTarget = "line"
+paths = [
+    '''(^|/)resto-services/services-app/src/test/java/com/techtwo/restosystem/services/batch/ServicesUnitTest\.java$''',
+]
+regexes = [
+    '''0123456789abcdef[0-9a-f]+_strong_secret''',
+]

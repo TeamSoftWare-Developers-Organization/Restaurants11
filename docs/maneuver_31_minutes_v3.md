@@ -32,9 +32,9 @@
   - توقيع APK عبر `key.properties` والتجربة على هاتف Android فعلي (`a7_4`).
 - **فحص Gitleaks (`origin/main @ 124da86` — عبر `podman` بوضع `--redact`):**
   - فحص الشجرة الحالية (`dir`, `4.67 MB`): `3` تنبيهات (`exit code 2`) — **صفر تسريبات إنتاجية حقيقية**:
-    1. `resto-cloud/crates/resto-server/src/ledger/mod.rs:307` — **إنذار كاذب (False Positive)** على استعلام SQL (`signing_key_version, signature_b64`).
+    1. `resto-cloud/crates/resto-server/src/ledger/mod.rs:307` — **إنذار كاذب (False Positive)** على استعلام SQL (`SELECT` لأعمدة سلسلة التدقيق).
     2. `resto-services/.../ServicesUnitTest.java:20` — **قيمة اختبار وهمية (Test Fixture)** داخل اختبار JUnit.
-    3. `restaurantsApi/verify_token_manually.py:13` — **رمز JWT تطويري منتهي الصلاحية** في سكربت تشخيص قديم (`0706f4b`, `2026-09-16`)؛ يُوصى بحذف السكربت من المستودع.
+    3. `restaurantsApi/verify_token_manually.py:13` — **رمز JWT تطويري منتهي الصلاحية** في سكربت تشخيص قديم (`0706f4b`, `2026-09-16`) — **تم حذفه من `origin/main`** مع إضافة `.gitleaks.toml` محصور بالإنذارين الكاذبين فقط (`gitleaks dir` يعود الآن بـ **`exit code 0` / `no leaks found`**).
   - فحص تاريخ Git (`193` التزاماً، `6.49 MB`): نفس التنبيهات الثلاثة فقط (لا توجد مفاتيح إنتاج أو ملفات `.env`/`.key`/`.pem` متتبَّعة).
 - **بنود ما قبل الإنتاج (`g4`):**
   1. تدوير مفتاح API الذي ظهر سابقاً في المحادثة فوراً من لوحة تحكم المزوّد.
