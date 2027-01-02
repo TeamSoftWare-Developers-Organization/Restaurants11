@@ -1,0 +1,16 @@
+[package]
+name = "delivery-notifier"
+version = "1.0.0"
+edition = "2021"
+description = "RestoERP RabbitMQ -> FCM v1 & gRPC Stream Bridge for Delivery Orders"
+
+[dependencies]
+futures-lite = "2.3"
+lapin = "2.5"
+redis = { version = "0.27", features = ["tokio-comp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

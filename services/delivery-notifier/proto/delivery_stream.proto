@@ -1,0 +1,27 @@
+syntax = "proto3";
+package restoerp.delivery.v1;
+
+service DeliveryAlertStream {
+  // بث لحظي لطلبات الأونلاين وإشارات إخفاء البطاقة عند القفل
+  rpc StreamOrderAlerts (DriverSubscribeRequest) returns (stream DeliveryAlertEvent);
+}
+
+message DriverSubscribeRequest {
+  string driver_id = 1;
+  string branch_id = 2;
+}
+
+enum AlertKind {
+  ALERT_KIND_UNSPECIFIED = 0;
+  ORDER_READY = 1;
+  ORDER_LOCKED = 2;
+}
+
+message DeliveryAlertEvent {
+  string event_id = 1;
+  string order_id = 2;
+  string branch_id = 3;
+  AlertKind kind = 4;
+  string locked_by_driver_id = 5;
+  int64 timestamp_utc = 6;
+}

@@ -1,0 +1,19 @@
+{
+  "buckets": [
+    {
+      "name": "restoerp-public-logos",
+      "access": "public-read-only",
+      "custom_domain": "logos.restoerp.com",
+      "purpose": "شعارات المطاعم وصور القوائم العامة فقط",
+      "cors_allowed_methods": ["GET", "HEAD"]
+    },
+    {
+      "name": "restoerp-private-vault",
+      "access": "private-presigned-only",
+      "public_access_block": true,
+      "purpose": "إشعارات الحوالات البنكية وملفات إثباتات .ots",
+      "presigned_url_ttl_seconds": 300,
+      "encryption": "AES256"
+    }
+  ]
+}

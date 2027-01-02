@@ -1,0 +1,92 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: restoerp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-restoerp}
+      POSTGRES_USER: ${POSTGRES_USER:-resto_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    command:
+      - "postgres"
+      - "-c"
+      - "config_file=/etc/postgresql/postgresql-pgaudit.conf"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ../postgres/postgresql-pgaudit.conf:/etc/postgresql/postgresql-pgaudit.conf:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-resto_admin} -d ${POSTGRES_DB:-restoerp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - resto_internal
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: restoerp-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-resto_admin}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 500
+      DEFAULT_POOL_SIZE: 40
+      AUTH_TYPE: scram-sha-256
+    volumes:
+      - ../pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    ports:
+      - "127.0.0.1:6432:5432"
+    networks:
+      - resto_internal
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: restoerp-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "/usr/local/etc/redis/redis.conf"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+    volumes:
+      - redis_data:/data
+      - ../redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD} ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - resto_internal
+
+  coredns:
+    image: coredns/coredns:1.11.3
+    container_name: restoerp-coredns
+    restart: unless-stopped
+    command: ["-conf", "/etc/coredns/Corefile"]
+    volumes:
+      - ../coredns/Corefile:/etc/coredns/Corefile:ro
+      - ../coredns/db.trial.restoerp.com:/etc/coredns/db.trial.restoerp.com:ro
+    ports:
+      - "127.0.0.1:5353:53/udp"
+      - "127.0.0.1:5353:53/tcp"
+    networks:
+      - resto_internal
+
+volumes:
+  pg_data:
+  redis_data:
+
+networks:
+  resto_internal:
+    driver: bridge

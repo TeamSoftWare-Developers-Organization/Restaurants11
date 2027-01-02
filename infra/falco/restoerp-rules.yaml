@@ -1,0 +1,22 @@
+- rule: RestoERP Shell Spawned in Distroless Container
+  desc: Detect any shell execution inside RestoERP production containers
+  condition: >
+    spawned_process and container
+    and container.image.repository startswith "restoerp/"
+    and proc.name in (sh, bash, dash, ash, zsh, curl, wget, nc)
+  output: >
+    CRITICAL Shell or network tool spawned in Distroless container
+    (user=%user.name container=%container.name image=%container.image.repository cmd=%proc.cmdline)
+  priority: CRITICAL
+  tags: [restoerp, container, mitre_execution]
+
+- rule: RestoERP Sensitive Credential File Access
+  desc: Detect unexpected reads of /etc/shadow or OpenBao/TLS private keys
+  condition: >
+    open_read and container
+    and (fd.name = /etc/shadow or fd.name startswith /etc/step-ca/secrets)
+  output: >
+    WARNING Sensitive credential file accessed
+    (user=%user.name proc=%proc.name file=%fd.name container=%container.name)
+  priority: WARNING
+  tags: [restoerp, credential_access]

@@ -1,8 +1,8 @@
 [package]
 name = "restosystem-pos"
 version = "1.0.0"
-description = "RestoSystem - Standalone Desktop Restaurant Management & POS Suite by TechTwo"
-authors = ["TechTwo Team"]
+description = "RestoSystem - 100% Rust Native Desktop POS Suite by TeamSoftWare"
+authors = ["TeamSoftWare-Developers-Organization"]
 edition = "2021"
 
 [lib]
@@ -14,14 +14,35 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-shell = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+obfstr = "0.4"
+ed25519-dalek = "2"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tonic = { version = "0.12", features = ["tls", "tls-roots"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
-    "Win32_System_JobObjects",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
     "Win32_System_Threading",
 ] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = "z"

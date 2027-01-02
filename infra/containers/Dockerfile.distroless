@@ -1,0 +1,15 @@
+# Multi-stage build لخدمات أيوب (webhook-dispatcher / delivery-notifier) بصورة Google Distroless
+FROM rust:1.83-bookworm AS builder
+ARG SERVICE_NAME=webhook-dispatcher
+WORKDIR /build
+COPY services/${SERVICE_NAME}/Cargo.toml services/${SERVICE_NAME}/Cargo.lock* ./
+COPY services/${SERVICE_NAME}/src ./src
+RUN cargo build --release --locked || cargo build --release
+RUN cp target/release/${SERVICE_NAME} /build/service-bin
+
+# الصورة النهائية: Google Distroless بدون Shell أو مدير حزم وبمستخدم nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /build/service-bin /app/service-bin
+USER nonroot:nonroot
+ENTRYPOINT ["/app/service-bin"]

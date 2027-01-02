@@ -53,8 +53,8 @@ def _format_zatca_timestamp(invoice_date: Union[datetime, str, None]) -> str:
         case None | "":
             return timezone.now().astimezone(dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         case datetime() as dt:
-            utc_dt = dt.astimezone(dt_timezone.utc) if timezone.is_aware(dt) else dt.replace(tzinfo=dt_timezone.utc)
-            return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            aware_dt = dt if timezone.is_aware(dt) else timezone.make_aware(dt, timezone.get_current_timezone())
+            return aware_dt.astimezone(dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         case raw:
             return str(raw).strip()
 
@@ -68,7 +68,7 @@ def generate_zatca_tlv_base64(
 ) -> str:
     """
     توليد نص التشفير TLV Base64 للفاتورة الإلكترونية:
-    Tag 1: اسم المنشأة | Tag 2: الرقم الضريبي | Tag 3: التاريخ | Tag 4: الإجمالي | Tag 5: الضريبة
+    Tag 1: اسم المنشأة | Tag 2: الرقم الضريبي | Tag 3: التاريخ (UTC) | Tag 4: الإجمالي | Tag 5: الضريبة
     """
     seller_str = (seller_name or "My Restaurant").strip()
     tax_no_str = (tax_number or "300000000000003").strip()

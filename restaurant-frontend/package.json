@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev --webpack -p 3005",
     "build": "next build",
+    "build:obfuscated": "next build && node scripts/obfuscate-out.mjs",
     "start": "next start -p 3005",
     "lint": "eslint",
     "tauri": "tauri"
@@ -23,7 +24,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
-    "@tauri-apps/cli": "^2.12.4",
+    "@tauri-apps/cli": "^2.12.6",
     "@types/node": "^20",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19",

@@ -1,0 +1,101 @@
+{
+  "vhosts": [
+    { "name": "/restoerp" }
+  ],
+  "exchanges": [
+    {
+      "name": "resto.events.topic",
+      "vhost": "/restoerp",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "resto.events.dlx",
+      "vhost": "/restoerp",
+      "type": "fanout",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {
+      "name": "q.order.kitchen",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.inventory",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.delivery.ready",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.delivery.locked",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.delivery.picked_up",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.delivered.loyalty",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.webhook.dispatch",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.order.ai.analytics",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum", "x-dead-letter-exchange": "resto.events.dlx" }
+    },
+    {
+      "name": "q.resto.events.dlq",
+      "vhost": "/restoerp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": { "x-queue-type": "quorum" }
+    }
+  ],
+  "bindings": [
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.kitchen", "destination_type": "queue", "routing_key": "order.kitchen", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.inventory", "destination_type": "queue", "routing_key": "order.inventory", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.delivery.ready", "destination_type": "queue", "routing_key": "order.delivery.ready", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.delivery.locked", "destination_type": "queue", "routing_key": "order.delivery.locked", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.delivery.picked_up", "destination_type": "queue", "routing_key": "order.delivery.picked_up", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.delivered.loyalty", "destination_type": "queue", "routing_key": "order.delivered.loyalty", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.webhook.dispatch", "destination_type": "queue", "routing_key": "order.webhook.dispatch", "arguments": {} },
+    { "source": "resto.events.topic", "vhost": "/restoerp", "destination": "q.order.ai.analytics", "destination_type": "queue", "routing_key": "order.ai.analytics", "arguments": {} },
+    { "source": "resto.events.dlx", "vhost": "/restoerp", "destination": "q.resto.events.dlq", "destination_type": "queue", "routing_key": "#", "arguments": {} }
+  ]
+}

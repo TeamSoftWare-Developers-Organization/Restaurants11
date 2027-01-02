@@ -1,0 +1,6 @@
+name 'restoerp_hardening'
+maintainer 'Ayoub - TeamSoftWare-Developers-Organization'
+license 'Proprietary'
+description 'Linux OS hardening and Lynis baseline for RestoERP nodes'
+version '1.0.0'
+chef_version '>= 17.0'

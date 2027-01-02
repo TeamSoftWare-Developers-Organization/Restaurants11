@@ -1,0 +1,11 @@
+trial.restoerp.com:53 {
+    file /etc/coredns/db.trial.restoerp.com
+    log
+    errors
+}
+
+.:53 {
+    forward . 1.1.1.1 9.9.9.9
+    cache 30
+    errors
+}

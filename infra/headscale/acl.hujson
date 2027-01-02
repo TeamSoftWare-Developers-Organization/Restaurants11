@@ -1,0 +1,41 @@
+{
+  "groups": {
+    "group:admins": ["ayoub@", "zhafer@"]
+  },
+  "tagOwners": {
+    "tag:app-nodes": ["group:admins"],
+    "tag:db-nodes": ["group:admins"],
+    "tag:openbao": ["group:admins"],
+    "tag:ci": ["group:admins"],
+    "tag:superdev": ["group:admins"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["group:admins"],
+      "dst": [
+        "tag:app-nodes:22,443",
+        "tag:db-nodes:22,5432,6379,15672",
+        "tag:openbao:22,8200",
+        "tag:ci:22,8080",
+        "tag:superdev:443"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": ["tag:app-nodes"],
+      "dst": [
+        "tag:db-nodes:5432,6379,5672",
+        "tag:openbao:8200"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": ["tag:ci"],
+      "dst": [
+        "tag:app-nodes:22,443",
+        "tag:openbao:8200"
+      ]
+    }
+  ]
+}
