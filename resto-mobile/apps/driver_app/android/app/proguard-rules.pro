@@ -10,7 +10,9 @@
 -keep class com.it_nomads.fluttersecurestorage.** { *; }
 -keep class androidx.security.crypto.** { *; }
 
-# freeRASP / Talsec
+# freeRASP / Talsec (9.2.1 uses app.talsec.rasp.flutter)
+-keep class app.talsec.rasp.flutter.** { *; }
+-dontwarn app.talsec.rasp.flutter.**
 -keep class com.aheaditec.freerasp.** { *; }
 -dontwarn com.aheaditec.freerasp.**
 -keep class com.aheaditec.talsec_security.** { *; }
