@@ -32,7 +32,6 @@ jobs:
 
     env:
       TARGET_APP: ${{ inputs.app }}
-      OUT_DIR: ${{ runner.temp }}/resto-mobile-out
 
     steps:
       - name: Checkout repository
@@ -88,6 +87,7 @@ jobs:
       - name: Decode signing keystore into runner temp
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          OUT_DIR: ${{ runner.temp }}/resto-mobile-out
         run: |
           set -euo pipefail
           umask 077
@@ -98,6 +98,7 @@ jobs:
 
       - name: Build signed release APK via build_release.sh
         env:
+          OUT_DIR: ${{ runner.temp }}/resto-mobile-out
           API_BASE_URL: ${{ vars.API_BASE_URL }}
           SSL_PIN_ALLOWED_HOST: ${{ vars.SSL_PIN_ALLOWED_HOST }}
           SSL_PINS_SHA256: ${{ secrets.SSL_PINS_SHA256 }}
