@@ -15,9 +15,9 @@ REPO_DIR="${REPO_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 
 sanitize_stream() {
   sed -E \
-    -e 's|(postgres://)[^[:space:]]+|\1[REDACTED]|gi' \
-    -e 's|(DATABASE_URL|POSTGRES_URL|JWT_SECRET|DELIVERY_QR_HMAC_SECRET|SUPERDEV_MASTER_PASSCODE|password|secret|token)[[:space:]]*[:=][[:space:]]*[^[:space:]]+|\1=[REDACTED]|gi' \
-    -e 's|(Bearer )[A-Za-z0-9._-]+|\1[REDACTED]|gi'
+    -e 's#(postgres://)[^[:space:]]+#\1[REDACTED]#gi' \
+    -e 's#(DATABASE_URL|POSTGRES_URL|JWT_SECRET|DELIVERY_QR_HMAC_SECRET|SUPERDEV_MASTER_PASSCODE|password|secret|token)[[:space:]]*[:=][[:space:]]*[^[:space:]]+#\1=[REDACTED]#gi' \
+    -e 's#(Bearer )[A-Za-z0-9._-]+#\1[REDACTED]#gi'
 }
 
 print_evidence_dir() {

@@ -54,9 +54,9 @@ log_summary() {
 redact_line() {
   # Strip potential secret/token/url patterns before saving evidence lines
   sed -E \
-    -e 's|(postgres://)[^[:space:]]+|\1[REDACTED]|gi' \
-    -e 's|(DATABASE_URL|POSTGRES_URL|JWT_SECRET|DELIVERY_QR_HMAC_SECRET|SUPERDEV_MASTER_PASSCODE)[[:space:]]*[:=][[:space:]]*[^[:space:]]+|\1=[REDACTED]|gi' \
-    -e 's|(Bearer )[A-Za-z0-9._-]+|\1[REDACTED]|gi'
+    -e 's#(postgres://)[^[:space:]]+#\1[REDACTED]#gi' \
+    -e 's#(DATABASE_URL|POSTGRES_URL|JWT_SECRET|DELIVERY_QR_HMAC_SECRET|SUPERDEV_MASTER_PASSCODE)[[:space:]]*[:=][[:space:]]*[^[:space:]]+#\1=[REDACTED]#gi' \
+    -e 's#(Bearer )[A-Za-z0-9._-]+#\1[REDACTED]#gi'
 }
 
 log_summary "=== RestoERP Maneuver #31 — Staging Runner ==="
