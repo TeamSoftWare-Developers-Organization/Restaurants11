@@ -51,13 +51,13 @@ class FreeRaspService implements RaspSecurityService {
     final talsecConfig = TalsecConfig(
       androidConfig: AndroidConfig(
         packageName: config.androidPackageName.trim(),
-        signingCertHashes: config.signingCertHashesBase64,
+        certificateHashes: config.signingCertHashesBase64,
       ),
       iosConfig: (config.iosBundleId.trim().isNotEmpty &&
               config.iosTeamId.trim().isNotEmpty)
           ? IOSConfig(
-              bundleIds: [config.iosBundleId.trim()],
-              teamId: config.iosTeamId.trim(),
+              appBundleIds: [config.iosBundleId.trim()],
+              appTeamId: config.iosTeamId.trim(),
             )
           : null,
       watcherMail: config.watcherEmail.trim(),
