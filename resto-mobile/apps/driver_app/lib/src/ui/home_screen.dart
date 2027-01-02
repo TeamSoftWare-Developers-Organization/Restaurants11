@@ -38,10 +38,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!order.hasMapCoordinates) return;
     final lat = order.customerLat!.trim();
     final lng = order.customerLng!.trim();
-    final uri = Uri.parse(
+    final geoUri = Uri.parse('geo:$lat,$lng?q=$lat,$lng');
+    if (await canLaunchUrl(geoUri)) {
+      final launched = await launchUrl(
+        geoUri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (launched) return;
+    }
+    final fallbackUri = Uri.parse(
       'https://www.google.com/maps/search/?api=1&query=$lat,$lng',
     );
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    await launchUrl(fallbackUri, mode: LaunchMode.externalApplication);
   }
 
   Future<void> _dialPhone(String phone) async {

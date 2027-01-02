@@ -93,6 +93,16 @@ async fn live_postgres_rls_and_security_migrations_0001_to_0008() {
         assert!(err.is_err(), "resto_app_rw must be denied: {stmt}");
     }
 
+    // 5b. الهجرة 0007: رفض UPDATE / DELETE / TRUNCATE على driver_settlements
+    for stmt in [
+        "UPDATE driver_settlements SET note = 'TAMPERED'",
+        "DELETE FROM driver_settlements",
+        "TRUNCATE TABLE driver_settlements",
+    ] {
+        let err = sqlx::query(stmt).execute(&pool).await;
+        assert!(err.is_err(), "resto_app_rw must be denied: {stmt}");
+    }
+
     // 6. الهجرة 0007: سباق 5 اتصالات متوازية لقبول نفس order_id (1 يفوز و4 يرجعون 0 صفوف)
     let tenant_id = TenantId::new(Uuid::new_v4());
     let mut setup_tx = begin_tenant_tx(&pool, tenant_id).await.expect("setup tx");
